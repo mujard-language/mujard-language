@@ -2,7 +2,8 @@
 
 Mujard is a simple language for programming boards. **Bare code. Every board.** Light and fast hardware programming.
 It is compiled to C++ and then by the same compilers Arduino uses, so it runs at the same speed, on every board the
-Mujard server can build for. Source files end in `.muj` (`.mjd` is accepted too).
+toolchain supports - built locally for free with `mujard-build` or `arduino-cli`, or through the optional hosted
+build service. Source files end in `.muj` (`.mjd` is accepted too).
 
 > **Status: implemented, pre-1.0.** This page is the reference the Mujard compiler and libraries are built to.
 > The compiler (lexer, parser, checker, C++ generator), the `mujard_rt` runtime and the CLI are implemented, and every
