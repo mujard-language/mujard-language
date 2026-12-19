@@ -69,6 +69,7 @@ var builtins = []command{
 	{"describe", "Mujard language", "write a .mlib library description from an Arduino library's headers", "<library folder> [--out file.mlib | --print]", runMujardDescribe},
 	{"doc", "Mujard language", "write the language reference pages (built-ins, boards, registers, errors)", "<out dir>", runMujardDoc},
 	{"pkg", "Mujard language", "Mujard packages: search | info <name> | install <name>[@version] | publish <folder> --version x.y.z", "search [text] | info <name> | install <name>[@version] [--dir d] [--force] | publish <folder> --version x.y.z [--name n] [--board b] [--description d]", runPkg},
+	{"manifest", "Mujard language", "the project manifest (mujard-project.json) every Mujard client reads the same way", "show | init [--board b] | check [--dir d]", runManifest},
 	{"repl", "Mujard language", "type Mujard lines and see what they do, on this PC's simulated board (same runtime as a build)", "[--board uno]", runRepl},
 	{"lsp", "Mujard language", "the Mujard language server for editors (VS Code, Neovim...): errors, completion, hover, formatting", "[--stdio]", runLsp},
 	// This machine

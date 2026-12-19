@@ -67,6 +67,7 @@ Every name a program can use. `[lib]` names need `use mujard.<name>` first; `[te
 | `show` | function | `show(label, value, as?)` |
 | `since` | function | `since(time) -> time` |
 | `smooth` | function | `smooth(value, count)` |
+| `softpower` | object `use mujard.softpower` | `softpower` |
 | `software` | constant | `ResetReason` |
 | `spi` | object `use mujard.spi` | `spi` |
 | `stopped` | function `[test]` | `stopped() -> bool` |

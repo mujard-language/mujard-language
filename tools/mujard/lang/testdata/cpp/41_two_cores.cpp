@@ -44,16 +44,19 @@ struct mujard_Task_counter : mujard::Task {
 } mujard_task_counter;
 #line 9 "41_two_cores.muj"
 static void mujard_coreTask_3(void*) {
-#line 1 "41_two_cores.muj"
+#line 9 "41_two_cores.muj"
     mujard::coreInitFlashSafe();
-#line 1 "41_two_cores.muj"
-for (;;) {
-    if (mujard::stopping()) break;  // halted: secondary cores stop too (spec 6.7)
-#line 2 "41_two_cores.muj"
-mujard_task_counter.run();
-#line 1 "41_two_cores.muj"
-}
-#line 57 "mujard_program.cpp"
+#line 9 "41_two_cores.muj"
+    for (;;) {
+#line 9 "41_two_cores.muj"
+        if (mujard::stopping()) break;  // halted: secondary cores stop too (spec 6.7)
+#line 9 "41_two_cores.muj"
+        mujard_task_counter.run();
+#line 9 "41_two_cores.muj"
+        mujard::coreIdle();
+#line 9 "41_two_cores.muj"
+    }
+#line 60 "mujard_program.cpp"
 }
 
 void setup() {
@@ -63,7 +66,7 @@ void setup() {
     mujard::coreInitFlashSafe();
 #line 9 "41_two_cores.muj"
     if (xTaskCreatePinnedToCore(mujard_coreTask_3, "mujard_coreTask_3", 8192, nullptr, 1, nullptr, 1) != pdPASS) mujard::fail("A block on core 1 could not start: no memory for its task", 9);
-#line 67 "mujard_program.cpp"
+#line 70 "mujard_program.cpp"
 }
 
 void loop() {
@@ -72,14 +75,14 @@ void loop() {
     if (mujard_every_4.due()) {
         while (q.available()) {
             mujard::print(mujard::Text().add("core 1 says ").add_opt(q.pop()));
-#line 76 "mujard_program.cpp"
+#line 79 "mujard_program.cpp"
         }
     }
 #line 19 "41_two_cores.muj"
     if (mujard_every_5.due()) {
         led.toggle();
         mujard::print(mujard::Text().add("main core alive (").add((int32_t)(2)).add(" cores)"));
-#line 83 "mujard_program.cpp"
+#line 86 "mujard_program.cpp"
     }
 }
 

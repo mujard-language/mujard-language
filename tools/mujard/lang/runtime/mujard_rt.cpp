@@ -27,11 +27,16 @@
 #elif defined(ARDUINO_ARCH_RP2040)
 #include <pico/unique_id.h>
 #include <pico/flash.h>
+#include <hardware/structs/watchdog.h>
 #elif defined(ARDUINO_ARCH_MBED) || defined(ARDUINO_ARCH_MBED_NANO)
 #include <nrf.h>
 #include <mbed_stats.h>
 #endif
 
+// Telemetry (docs/lang/MUJARD_APP_PROTOCOL.md "Telemetry messages"): AVR, ESP32, RP2040 and the PC test build.
+#if defined(ARDUINO_ARCH_AVR) || defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2040) || defined(MUJARD_HOST_TEST)
+#define MUJARD_TELEMETRY 1
+#endif
 #if defined(ARDUINO_ARCH_RP2040)
 // RP2040/RP2350: a flash write stalls the peer core's XIP fetch, so EEPROM.commit() must run inside the SDK's
 // flash_safe_execute (its multicore lockout) or the peer faults mid-erase. The callback carries commit()'s own
@@ -40,6 +45,16 @@ static void flashCommit(void* ok) { *static_cast<bool*>(ok) = EEPROM.commit(); }
 #endif
 
 namespace mujard {
+
+#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2040)
+// These cores have no port-mode registers: the runtime records each pinMode it makes for the pins snapshot.
+// Defined here, outside MUJARD_TELEMETRY: every Output/Input/Pwm init calls it, with or without telemetry
+// (a program without telemetry failed to link on ESP32/RP2040 when this lived in the telemetry block, 2026-11-26).
+static uint8_t telModeTrk_[49];  // 0 = the runtime never configured this pin; else 'i'/'o'/'p'
+static void telNoteMode(uint8_t p, uint8_t m) {
+    if (p < 49) telModeTrk_[p] = m == OUTPUT ? (uint8_t)'o' : m == INPUT_PULLUP ? (uint8_t)'p' : (uint8_t)'i';
+}
+#endif
 
 // ---- time: micros() wraps every 71 minutes; this clock doesn't (it must be read at least that often, which tick() does)
 
@@ -197,6 +212,17 @@ bool coreInitFlashSafe() {
     return ready;
 #else
     return true;  // a single core, or a board whose flash write is driver-managed (ESP32 NVS)
+#endif
+}
+
+void coreIdle() {
+    // A block on another core loops forever; between its turns (a task waiting, a timer not due) it rests one scheduler
+    // tick instead of spinning. A bare loop ran that core at 100% for the whole wait - on the ESP32 it shared core 1 with
+    // the main loop at equal priority and took about half of it (found in the 2026-11-21 audit).
+#if defined(ARDUINO_ARCH_ESP32)
+    vTaskDelay(1);  // 1 tick (1 ms): the main loop, Wi-Fi and the idle task get the core
+#else
+    delay(1);       // arduino-pico: sleep_ms - the core waits for its timer instead of burning cycles
 #endif
 }
 
@@ -487,6 +513,9 @@ void fail(const char* message, int line) {
     halted_ = true;
 #ifdef LED_BUILTIN
     pinMode(LED_BUILTIN, OUTPUT);
+#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2040)
+    telNoteMode(LED_BUILTIN, OUTPUT);
+#endif
 #endif
 }
 
@@ -531,6 +560,9 @@ void halt(const char* reason) {
     halted_ = true;
 #ifdef LED_BUILTIN
     pinMode(LED_BUILTIN, OUTPUT);
+#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2040)
+    telNoteMode(LED_BUILTIN, OUTPUT);
+#endif
 #endif
 }
 
@@ -925,6 +957,9 @@ bool Every::due() {
 
 void Output::init() {
     pinMode(pin_, OUTPUT);
+#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2040)
+    telNoteMode(pin_, OUTPUT);
+#endif
     set(state_);  // through digitalWrite: it also disconnects a PWM timer from the pin, once
 #ifdef MUJARD_DIRECT_PINS
     uint8_t port = digitalPinToPort(pin_);
@@ -955,6 +990,9 @@ void Output::set(bool v) {
 void Output::stop() {
 #ifndef MUJARD_NO_MELODY
     if (mode_ == 3) noTone(pin_);
+#endif
+#ifdef MUJARD_HAS_TONE
+    if (toneOn_) { noTone(pin_); toneOn_ = false; }
 #endif
     mode_ = 0;
 }
@@ -1090,6 +1128,7 @@ void Output::tone(Freq f, Time length) {
 #ifdef MUJARD_HAS_TONE
     if (length > 0) ::tone(pin_, (unsigned int)(f / 1000), (unsigned long)(length / 1000));
     else ::tone(pin_, (unsigned int)(f / 1000));
+    toneOn_ = true;  // mode_ stays 0 for a plain tone, so stop() needs this to know noTone() is owed
 #endif
 }
 #endif
@@ -1177,6 +1216,9 @@ void Input::init() {
     if (pull_ == 2) mode = INPUT_PULLDOWN;
 #endif
     pinMode(pin_, mode);
+#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2040)
+    telNoteMode(pin_, mode);
+#endif
 #ifdef MUJARD_DIRECT_PINS
     uint8_t port = digitalPinToPort(pin_);
     if (port != NOT_A_PIN) {
@@ -1248,6 +1290,9 @@ static const float PWM_MAX = 255.0f;  // analogWrite's default 8-bit range on th
 
 void Pwm::init() {
     pinMode(pin_, OUTPUT);
+#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2040)
+    telNoteMode(pin_, OUTPUT);
+#endif
     out(level_);
 }
 
@@ -1761,7 +1806,11 @@ void restart() {
 
 #if defined(ARDUINO_ARCH_AVR)
 static volatile bool wakeFired = false;
-static void wakeIsr() { wakeFired = true; }
+static volatile int8_t wakeIp = -1;  // the external interrupt armed for the wake, -1 = none
+static void wakeIsr() {
+    wakeFired = true;
+    if (wakeIp >= 0) detachInterrupt((uint8_t)wakeIp);  // a LOW level keeps firing while held: once is enough
+}
 ISR(WDT_vect) {}  // the interrupt only has to wake the chip
 
 // One watchdog interval of power-down sleep. The timers stop, so micros() doesn't see this time.
@@ -1789,15 +1838,28 @@ static Time avrSleep(Time t, int8_t pin, uint8_t mode) {
         if (ip == NOT_AN_INTERRUPT) ip = -1;
     }
 #endif
-    if (ip >= 0) attachInterrupt((uint8_t)ip, wakeIsr, mode);
-    uint64_t slept = 0, want = (uint64_t)t;
-    while (slept < want && !wakeFired) {
-        int8_t w = 9;
-        while (w > 0 && (uint64_t)chunkMs[w] * 1000 > want - slept) w--;
+    // mode is a wake LEVEL (HIGH/LOW). Power-down stops the I/O clock, and without it the ATmega328P's INT0/INT1
+    // (and INT4-7 on the 2560, INT6 on the 32U4) don't see edges at all - a FALLING interrupt never wakes an Uno.
+    // The LOW-level interrupt is detected without the clock on every AVR here, so a LOW wake uses it. There is
+    // no HIGH-level interrupt (HIGH == CHANGE on this core): a HIGH wake also reads the pin after each
+    // watchdog chunk, in chunks of at most 512 ms.
+    bool pollHigh = false;
+    if (ip >= 0) {
+        wakeIp = (int8_t)ip;
+        pollHigh = mode == HIGH;
+        attachInterrupt((uint8_t)ip, wakeIsr, mode == LOW ? LOW : (mode == HIGH ? CHANGE : mode));
+    }
+    uint64_t slept = 0, want = (uint64_t)(t > 0 ? t : 0);
+    bool untilWake = want == 0 && ip >= 0;  // no time limit: only the pin ends this sleep (spec 6.10)
+    while ((untilWake || slept < want) && !wakeFired) {
+        int8_t w = pollHigh ? 5 : 9;
+        while (!untilWake && w > 0 && (uint64_t)chunkMs[w] * 1000 > want - slept) w--;
         sleepChunk((uint8_t)w);
         slept += (uint64_t)chunkMs[w] * 1000;
+        if (pollHigh && digitalRead((uint8_t)pin) == HIGH) wakeFired = true;
     }
     if (ip >= 0) detachInterrupt((uint8_t)ip);
+    wakeIp = -1;
     wdt_disable();
     return (Time)slept;
 }
@@ -1830,15 +1892,19 @@ void power_sleep(Time t, int8_t pin, uint8_t mode) {
 void power_deep_sleep(Time t, int8_t pin, uint8_t mode) {
     saved_flush();
 #if defined(ARDUINO_ARCH_ESP32)
-    esp_sleep_enable_timer_wakeup((uint64_t)t);
+    bool pinArmed = false;
     if (pin >= 0 && (mode == HIGH || mode == LOW)) {
 #if SOC_PM_SUPPORT_EXT0_WAKEUP
-        esp_sleep_enable_ext0_wakeup((gpio_num_t)pin, mode);
+        pinArmed = esp_sleep_enable_ext0_wakeup((gpio_num_t)pin, mode) == ESP_OK;
 #else
         // no ext0 on the C3/C6: their deep-sleep wakeup is a GPIO level mask instead
-        esp_deep_sleep_enable_gpio_wakeup(1ULL << pin, mode == LOW ? ESP_GPIO_WAKEUP_GPIO_LOW : ESP_GPIO_WAKEUP_GPIO_HIGH);
+        pinArmed = esp_deep_sleep_enable_gpio_wakeup(1ULL << pin, mode == LOW ? ESP_GPIO_WAKEUP_GPIO_LOW
+                                                                              : ESP_GPIO_WAKEUP_GPIO_HIGH) == ESP_OK;
 #endif
     }
+    // t <= 0 with an armed pin: only the pin wakes the chip. A 0 us timer would wake it the instant it slept,
+    // so the timer is armed only for a real time - or when there is no pin, as before (sleep = restart).
+    if (t > 0 || !pinArmed) esp_sleep_enable_timer_wakeup((uint64_t)(t > 0 ? t : 0));
     esp_deep_sleep_start();  // does not return: the board restarts on waking
 #elif defined(ARDUINO_ARCH_ESP8266)
     ESP.deepSleep((uint32_t)t);  // GPIO16->RST restarts the board on waking; if it can't sleep it returns
@@ -1850,8 +1916,19 @@ void power_deep_sleep(Time t, int8_t pin, uint8_t mode) {
 #else
     (void)pin;
     (void)mode;
-    delay((unsigned long)(t / 1000));
+    delay((unsigned long)(t > 0 ? t / 1000 : 0));
     restart();
+#endif
+}
+
+bool power_wake_capable(int8_t pin) {
+    if (pin < 0) return false;
+#if defined(ARDUINO_ARCH_ESP32)
+    return esp_sleep_is_valid_wakeup_gpio((gpio_num_t)pin);
+#elif defined(ARDUINO_ARCH_AVR) && defined(digitalPinToInterrupt) && defined(NOT_AN_INTERRUPT)
+    return digitalPinToInterrupt((uint8_t)pin) != NOT_AN_INTERRUPT;
+#else
+    return false;  // ESP8266 (GPIO16->RST is a timer), RP2040 and the ARM cores: no press-to-wake in the runtime
 #endif
 }
 
@@ -1886,6 +1963,22 @@ bool app_on() { return false; }  // a program without app built-ins never talks 
 static bool appOn_ = false;
 static const char* appProgram_ = "";
 static uint32_t appHash_ = 0;
+
+// telemetry state lives this early so app_begin can arm it; the functions are below with the emitters
+#ifdef MUJARD_TELEMETRY
+static uint8_t telGroups_ = 0;        // enabled groups (TEL_* below)
+static uint32_t telInterval_ = 0;     // commanded interval; 0 = the board default
+static uint32_t telNext_[3] = {0, 0, 0};
+static uint32_t telLastAny_ = 0;      // last telemetry emission: messages are never back-to-back
+static uint8_t telRR_ = 0;            // round-robin start, so due groups share the passes
+static bool telBootPending_ = false;
+static uint8_t telResetFlags_ = 0;    // the reset flags captured at app_begin (MCUSR on AVR)
+static Opt<float> telVcc_;
+static uint32_t telVccAt_ = 0;
+static void telStatus();
+static void telTick();
+static void telCommand(const char* s);
+#endif
 
 bool app_on() { return appOn_; }
 
@@ -2040,8 +2133,27 @@ static void sendHello() {
 void app_begin(const char* program, uint32_t hash) {
     appProgram_ = program;
     appHash_ = hash;
+#if defined(ARDUINO_ARCH_AVR)
+    telResetFlags_ = MCUSR;  // the core never clears it: the reset flags of THIS boot
+#elif defined(ARDUINO_ARCH_ESP32)
+    telResetFlags_ = (uint8_t)esp_reset_reason();
+#elif defined(ARDUINO_ARCH_RP2040)
+    telResetFlags_ = (uint8_t)watchdog_hw->reason;  // the watchdog's record of the last reset cause
+#elif defined(MUJARD_HOST_TEST)
+    telResetFlags_ = fake::mcusr;
+#endif
     appStart();
     sendHello();
+#ifdef MUJARD_TELEMETRY
+    // a boot is a fresh board: telemetry off, clocks and flags reset, the boot event armed
+    telGroups_ = 0;
+    telInterval_ = 0;
+    telNext_[0] = telNext_[1] = telNext_[2] = 0;
+    telLastAny_ = 0;
+    telRR_ = 0;
+    telBootPending_ = true;
+    telStatus();  // the boot status: telemetry off until a host asks for it
+#endif
 }
 
 void app_control_hold(uint8_t kind) {
@@ -2167,6 +2279,12 @@ static void appInput(const char* s) {
         if (appOn_) sendHello();
         return;
     }
+#ifdef MUJARD_TELEMETRY
+    if (appOn_ && strncmp(s, "telemetry\t", 10) == 0) {
+        telCommand(s + 10);
+        return;
+    }
+#endif
     if (halted_ || !appOn_) return;  // a halted program takes no values or answers
     char* end;
     if (strncmp(s, "set\t", 4) == 0) {
@@ -2200,6 +2318,9 @@ static void appTick(Time t) {
             if (controlValue(c) != controlRest(c)) writeControl(i, controlRest(c));
         }
     }
+#ifdef MUJARD_TELEMETRY
+    telTick();
+#endif
     // the program changed a controlled variable itself: move the control in the app (checked 5 times a second)
     if (t < nextValueCheck_) return;
     nextValueCheck_ = t + 200000;
@@ -2214,6 +2335,379 @@ static void appTick(Time t) {
         }
     }
 }
+
+// ---- telemetry (docs/lang/MUJARD_APP_PROTOCOL.md "Telemetry messages"): opt-in, read-only hardware
+// observations on AVR, ESP32 and RP2040; the PC test build mirrors AVR. Other cores never see the
+// command handled, so they simply never answer - hosts treat that as unsupported.
+
+#ifdef MUJARD_TELEMETRY
+static const uint8_t TEL_PINS = 1, TEL_ADC = 2, TEL_EVENT = 4;
+static const uint32_t TEL_DEFAULT_MS = 250, TEL_MIN_MS = 50, TEL_GAP_MS = 20;
+static const uint8_t TEL_MAX_PINS = 27, TEL_MAX_ADC_MSG = 10;
+
+// ADC channels the board can convert: the 328P (Uno/Nano) has ADC0-ADC5; ESP32 classic reports
+// ADC1 (GPIO32-39, ADC2 shares the radio and is never reported); RP2040 has CH0-CH3 on GPIO26-29.
+// Other variants get support later; the host test build mirrors the 328P.
+#if defined(ARDUINO_ARCH_AVR)
+static const uint8_t TEL_ADC_CHANNELS =
+#if defined(__AVR_ATmega328P__)
+    6;
+#else
+    0;
+#endif
+#elif defined(ARDUINO_ARCH_ESP32)
+static const uint8_t TEL_ADC_CHANNELS =
+#if defined(CONFIG_IDF_TARGET_ESP32)
+    8;
+#else
+    0;  // S2/S3/C3 ADC maps differ - support later
+#endif
+#elif defined(ARDUINO_ARCH_RP2040)
+static const uint8_t TEL_ADC_CHANNELS = 4;
+#elif defined(MUJARD_HOST_TEST)
+static const uint8_t TEL_ADC_CHANNELS = 6;
+#endif
+
+// The wire id of ADC index i: channel numbers on AVR/host, GPIO numbers on ESP32/RP2040.
+static uint8_t telAdcId(uint8_t i) {
+#if defined(ARDUINO_ARCH_ESP32)
+#if defined(CONFIG_IDF_TARGET_ESP32)
+    return (uint8_t)(32 + i);
+#else
+    return i;  // unreachable: TEL_ADC_CHANNELS is 0 there
+#endif
+#elif defined(ARDUINO_ARCH_RP2040)
+    return (uint8_t)(26 + i);
+#else
+    return i;
+#endif
+}
+
+static void telU32(AppOut& o, uint32_t v) {
+    char b[12];
+    uToStr(v, b);
+    o.field(b);
+}
+
+static uint32_t telEffectiveMs() {
+    uint32_t iv = telInterval_ ? telInterval_ : TEL_DEFAULT_MS;
+    return iv < TEL_MIN_MS ? TEL_MIN_MS : iv;
+}
+
+// The groups the board can actually report: pins and adc need hardware access; event needs a reset source.
+static uint8_t telSupported() {
+    uint8_t m = TEL_EVENT | TEL_PINS;
+#if defined(ARDUINO_ARCH_AVR) || defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2040)
+    if (TEL_ADC_CHANNELS > 0) m |= TEL_ADC;
+#else  // MUJARD_HOST_TEST
+    m |= TEL_ADC;
+#endif
+    return m;
+}
+
+static void telGroupsText(char* out) {
+    char* p = out;
+    *p = 0;
+    if (telGroups_ & TEL_PINS) { memcpy(p, "pins", 5); p += 4; }
+    if (telGroups_ & TEL_ADC) { if (p != out) *p++ = ','; memcpy(p, "adc", 4); p += 3; }
+    if (telGroups_ & TEL_EVENT) { if (p != out) *p++ = ','; memcpy(p, "event", 6); p += 5; }
+    *p = 0;
+}
+
+// The authoritative configuration, sent on boot and after every valid command.
+static void telStatus() {
+    AppOut o("telemetry");
+    telU32(o, appMs_);
+    o.field(telGroups_ ? "on" : "off");
+    char g[24];
+    telGroupsText(g);
+    o.field(g[0] ? g : "-");
+    o.whole((int32_t)telInterval_);
+    o.end();
+}
+
+// ---- pins: pad readback and direction, never the output latch ----
+
+#if defined(ARDUINO_ARCH_AVR)
+static bool telPinEntry(uint8_t p, char* e) {
+    uint8_t port = digitalPinToPort(p);
+    if (port == NOT_A_PIN) return false;
+    uint8_t mask = digitalPinToBitMask(p);
+    volatile uint8_t* ddr = portModeRegister(port);
+    volatile uint8_t* pout = portOutputRegister(port);
+    volatile uint8_t* pinreg = portInputRegister(port);
+    // 'o' output (DDR set), 'p' input with pull-up (PORT set, DDR clear), 'i' plain input;
+    // level is the PIN register - what the pad actually reads, also for outputs.
+    char mode = (*ddr & mask) ? 'o' : ((*pout & mask) ? 'p' : 'i');
+    int level = (*pinreg & mask) ? 1 : 0;
+    int i = 0;
+    if (p >= 100) e[i++] = (char)('0' + p / 100);
+    if (p >= 10) e[i++] = (char)('0' + (p / 10) % 10);
+    e[i++] = (char)('0' + p % 10);
+    e[i++] = ':';
+    e[i++] = mode;
+    e[i++] = ':';
+    e[i++] = (char)('0' + level);
+    e[i] = 0;
+    return true;
+}
+#elif defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2040)
+// No port-mode registers: only pins the runtime configured are reported; the level is
+// digitalRead's pad readback (the GPIO input register), also for outputs.
+static bool telPinEntry(uint8_t p, char* e) {
+    uint8_t mode = telModeTrk_[p];
+    if (!mode) return false;
+    int level = digitalRead(p) ? 1 : 0;
+    int i = 0;
+    if (p >= 100) e[i++] = (char)('0' + p / 100);
+    if (p >= 10) e[i++] = (char)('0' + (p / 10) % 10);
+    e[i++] = (char)('0' + p % 10);
+    e[i++] = ':';
+    e[i++] = (char)mode;
+    e[i++] = ':';
+    e[i++] = (char)('0' + level);
+    e[i] = 0;
+    return true;
+}
+#else  // MUJARD_HOST_TEST: the shim's mode[]/input[] stand in for the registers
+static bool telPinEntry(uint8_t p, char* e) {
+    char mode = fake::mode[p] == OUTPUT ? 'o' : fake::mode[p] == INPUT_PULLUP ? 'p' : 'i';
+    int level = fake::input[p] ? 1 : 0;
+    int i = 0;
+    if (p >= 100) e[i++] = (char)('0' + p / 100);
+    if (p >= 10) e[i++] = (char)('0' + (p / 10) % 10);
+    e[i++] = (char)('0' + p % 10);
+    e[i++] = ':';
+    e[i++] = mode;
+    e[i++] = ':';
+    e[i++] = (char)('0' + level);
+    e[i] = 0;
+    return true;
+}
+#endif
+
+static bool telEmitPins() {
+    AppOut o("pins");
+    telU32(o, appMs_);
+    char e[8];
+    uint8_t n = 0;
+    for (uint8_t p = 0; p < NUM_DIGITAL_PINS && n < TEL_MAX_PINS; p++) {
+        if (telPinEntry(p, e)) {
+            o.field(e);
+            n++;
+        }
+    }
+    o.end();
+    return true;
+}
+
+// ---- adc: explicit channels only, the program's reference and timing preserved ----
+
+#if defined(ARDUINO_ARCH_AVR)
+/** One conversion on channel ch with the program's ADMUX reference and ADCSRA timing, then everything restored. */
+static uint16_t telAdcRaw(uint8_t ch) {
+    uint8_t admux = ADMUX, adcsra = ADCSRA;
+    ADMUX = (uint8_t)((admux & 0xC0) | (ch & 0x1F));  // keep REFS1:0, right-adjusted result
+    ADCSRA = (uint8_t)((adcsra & (uint8_t)~_BV(ADIE)) | _BV(ADEN));  // our poll never raises the program's ADC interrupt
+    ADCSRA |= _BV(ADSC);  // discard the first conversion after the mux change
+    while (ADCSRA & _BV(ADSC)) {
+    }
+    ADCSRA |= _BV(ADSC);
+    while (ADCSRA & _BV(ADSC)) {
+    }
+    uint16_t raw = (uint16_t)ADC;
+    ADMUX = admux;
+    ADCSRA = adcsra;
+    return raw;
+}
+
+// volts only when the reference is known: on the 328P that means the AVcc setting (REFS=01),
+// measured through the same bandgap method board_voltage() uses, cached for 30 s.
+#elif defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2040)
+static uint16_t telAdcRaw(uint8_t id) { return (uint16_t)analogRead(id); }
+#else  // MUJARD_HOST_TEST
+static uint16_t telAdcRaw(uint8_t ch) { return (uint16_t)analogRead(ch); }
+#endif
+
+#if defined(ARDUINO_ARCH_AVR)
+static Opt<float> telAdcVolts(uint16_t raw, uint8_t admux) {
+    if ((admux & 0xC0) != 0x40) return Opt<float>();  // only AVcc is a known, measurable reference
+    if (telVccAt_ == 0 || (int32_t)(appMs_ - telVccAt_) > 30000) {
+        telVcc_ = board_voltage();
+        telVccAt_ = appMs_;
+    }
+    if (!telVcc_.has || telVcc_.v <= 0) return Opt<float>();
+    return Opt<float>((float)raw * telVcc_.v / 1023.0f);
+}
+#elif defined(MUJARD_HOST_TEST)
+static Opt<float> telAdcVolts(uint16_t raw, uint8_t) {
+    if (fake::adcRefVolts <= 0) return Opt<float>();
+    return Opt<float>((float)raw * fake::adcRefVolts / 1023.0f);
+}
+#else  // ESP32/RP2040: the ADCs need per-chip calibration for real volts - raw counts only
+static Opt<float> telAdcVolts(uint16_t, uint8_t) { return Opt<float>(); }
+#endif
+
+static bool telEmitAdc() {
+    AppOut o("adc");
+    telU32(o, appMs_);
+    for (uint8_t ch = 0; ch < TEL_ADC_CHANNELS && ch < TEL_MAX_ADC_MSG; ch++) {
+#if defined(ARDUINO_ARCH_AVR)
+        uint8_t refBits = ADMUX & 0xC0;  // telAdcRaw reuses the program's reference bits
+#else
+        uint8_t refBits = 0;
+#endif
+        uint8_t id = telAdcId(ch);
+        uint16_t raw = telAdcRaw(id);
+        char e[32];
+        int i = 0;
+        char ib[4];
+        uToStr(id, ib);
+        for (const char* q = ib; *q; q++) e[i++] = *q;
+        e[i++] = ':';
+        char nb[8];
+        uToStr(raw, nb);
+        for (const char* q = nb; *q; q++) e[i++] = *q;
+        Opt<float> v = telAdcVolts(raw, refBits);
+        if (v.has && i < (int)sizeof(e) - 12) {  // leave room for the volts text and the terminator
+            char vb[24];
+            floatText(v.v, 3, vb);
+            e[i++] = ':';
+            for (const char* q = vb; *q && i < (int)sizeof(e) - 1; q++) e[i++] = *q;
+        }
+        e[i] = 0;
+        o.field(e);
+    }
+    o.end();
+    return true;
+}
+
+// ---- events ----
+
+static const char* telEventType() {
+    uint8_t f = telResetFlags_;
+#if defined(ARDUINO_ARCH_ESP32)
+    switch (f) {  // esp_reset_reason_t
+    case 1: case 8: return "boot";   // POWERON, DEEPSLEEP wake
+    case 4: return "crash";          // PANIC - an unknown type hosts show verbatim
+    case 3: case 15: return "reset"; // SW, SW_CPU
+    case 5: case 6: case 7: case 10: case 11: case 12: case 14: case 16: return "watchdog";
+    case 18: return "brownout";      // RTCWDT_BROWN_OUT
+    default: return "reset";
+    }
+#elif defined(ARDUINO_ARCH_RP2040)
+    // watchdog_hw->reason: bit 2 is the watchdog's own reset; anything else is a plain boot
+    return (f & 0x04) ? "watchdog" : "boot";
+#else
+    if (f & 0x08) return "watchdog";    // WDRF
+    if (f & 0x84) return "brownout";    // BODF | BORF
+    if (f & 0x02) return "reset";       // EXTRF
+    return "boot";
+#endif
+}
+
+static bool telEmitEvent() {
+    if (!telBootPending_) return false;
+    telBootPending_ = false;
+    AppOut o("event");
+    telU32(o, appMs_);
+    o.field(telEventType());
+    char d[16];
+    char* p = d;
+    uint8_t f = telResetFlags_;
+#if defined(ARDUINO_ARCH_ESP32)
+    memcpy(p, "reason=", 7);
+    p += 7;
+    uToStr(f, p);
+    p += strlen(p);
+#elif defined(ARDUINO_ARCH_RP2040)
+    memcpy(p, "reason=0x", 9);
+    p += 9;
+    *p++ = "0123456789abcdef"[f >> 4];
+    *p++ = "0123456789abcdef"[f & 15];
+#else
+    memcpy(p, "mcusr=0x", 8);
+    p += 8;
+    *p++ = "0123456789abcdef"[f >> 4];
+    *p++ = "0123456789abcdef"[f & 15];
+#endif
+    *p = 0;
+    o.field(d);
+    o.end();
+    return true;
+}
+
+// ---- the command and the scheduler ----
+
+static void telCommand(const char* s) {
+    // s = "on|off\t<groups>\t<interval_ms>" - the whole command must be exactly these three fields
+    const char* tab1 = strchr(s, '\t');
+    if (!tab1) return;
+    uint8_t want;
+    if (tab1 - s == 2 && strncmp(s, "on", 2) == 0) want = 1;
+    else if (tab1 - s == 3 && strncmp(s, "off", 3) == 0) want = 0;
+    else return;
+    const char* tab2 = strchr(tab1 + 1, '\t');
+    if (!tab2 || strchr(tab2 + 1, '\t')) return;
+    const char* iv = tab2 + 1;
+    if (!*iv) return;
+    uint32_t groups = 0;
+    const char* gs = tab1 + 1;
+    int glen = (int)(tab2 - gs);
+    if (glen == 0) return;
+    if (glen == 4 && strncmp(gs, "none", 4) == 0) groups = 0;
+    else if (glen == 3 && strncmp(gs, "all", 3) == 0) groups = 0x7;
+    else {
+        const char* p = gs;
+        uint8_t seen = 0;
+        while (p < tab2) {
+            const char* comma = p;
+            while (comma < tab2 && *comma != ',') comma++;
+            int len = (int)(comma - p);
+            uint8_t bit = len == 4 && strncmp(p, "pins", 4) == 0 ? TEL_PINS
+                     : len == 3 && strncmp(p, "adc", 3) == 0 ? TEL_ADC
+                     : len == 5 && strncmp(p, "event", 5) == 0 ? TEL_EVENT : 0;
+            if (!bit || (seen & bit)) return;  // unknown or duplicate group name
+            seen |= bit;
+            groups |= bit;
+            p = comma < tab2 ? comma + 1 : tab2;
+        }
+    }
+    uint32_t interval = 0;
+    for (const char* q = iv; *q; q++) {
+        if (*q < '0' || *q > '9') return;
+        interval = interval * 10 + (uint32_t)(*q - '0');
+        if (interval > 60000) return;
+    }
+    if (interval != 0 && interval < TEL_MIN_MS) return;
+    if (want && groups == 0) return;
+    if (!want && groups != 0) return;
+    telGroups_ = want ? (uint8_t)(groups & telSupported()) : 0;
+    telInterval_ = interval;
+    telStatus();
+}
+
+static void telTick() {
+    if (!telGroups_) return;
+    uint32_t now = appMs_;
+    if (now - telLastAny_ < TEL_GAP_MS) return;  // telemetry lines are never back-to-back
+    uint32_t eff = telEffectiveMs();
+    for (uint8_t k = 0; k < 3; k++) {
+        uint8_t g = (uint8_t)((telRR_ + k) % 3);
+        if (!(telGroups_ & (1u << g))) continue;
+        // telNext_[g] is the group's not-before time (last emit + interval); serial compare keeps wraps sane
+        bool due = g == 2 ? (telBootPending_ && (int32_t)(now - telNext_[g]) >= 0)
+                          : (int32_t)(now - telNext_[g]) >= 0;
+        if (!due) continue;
+        bool sent = g == 0 ? telEmitPins() : g == 1 ? telEmitAdc() : telEmitEvent();
+        if (!sent) continue;
+        telNext_[g] = now + eff;
+        telLastAny_ = now;
+        telRR_ = (uint8_t)((g + 1) % 3);
+        return;  // at most one telemetry message per pass
+    }
+}
+#endif  // MUJARD_TELEMETRY
 
 // show / plot / notify
 

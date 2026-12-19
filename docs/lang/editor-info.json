@@ -1,5 +1,5 @@
 {
-  "languageVersion": 69,
+  "languageVersion": 78,
   "keywords": [
     "after",
     "analog",
@@ -400,6 +400,12 @@
       "name": "smooth",
       "kind": "function",
       "detail": "smooth(value, count)"
+    },
+    {
+      "name": "softpower",
+      "kind": "object",
+      "detail": "softpower",
+      "lib": "softpower"
     },
     {
       "name": "software",
@@ -1238,7 +1244,7 @@
       {
         "name": "deep_sleep",
         "kind": "method",
-        "detail": "deep_sleep(time)"
+        "detail": "deep_sleep(time, wake_on?)"
       },
       {
         "name": "sleep",
@@ -1402,6 +1408,40 @@
         "name": "write",
         "kind": "method",
         "detail": "write(bits)"
+      }
+    ],
+    "softpower": [
+      {
+        "name": "hold_time",
+        "kind": "field",
+        "detail": "hold_time: time",
+        "type": "number"
+      },
+      {
+        "name": "off",
+        "kind": "event",
+        "detail": "off"
+      },
+      {
+        "name": "outputs",
+        "kind": "method",
+        "detail": "outputs(device)"
+      },
+      {
+        "name": "sleep",
+        "kind": "method",
+        "detail": "sleep(time?)"
+      },
+      {
+        "name": "sleep_mode",
+        "kind": "field",
+        "detail": "sleep_mode: text",
+        "type": "text"
+      },
+      {
+        "name": "watch",
+        "kind": "method",
+        "detail": "watch(pin)"
       }
     ],
     "spi": [

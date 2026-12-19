@@ -105,6 +105,8 @@ func dump(b *strings.Builder, n Node, depth int) {
 		line(")")
 	case *LimitDecl:
 		line("(limit %s %s)", expr(n.Target), expr(n.Range))
+	case *OtaDecl:
+		line("(ota every %s)", expr(n.Every))
 	case *ControlDecl:
 		switch {
 		case n.Hold:

@@ -185,6 +185,10 @@ func pkgInstall(c *apiClient, spec, dir string, force bool, w io.Writer) int {
 		fmt.Fprintln(w, "Couldn't record it in", pkgLockFile+":", err)
 		return 1
 	}
+	// W1: a folder with a project manifest declares the package there too (Studio, the website and builds read the same list).
+	if err := manifestAddDependency(dir, name, got); err != nil {
+		fmt.Fprintln(w, "Installed, but", manifestFile, "could not record it:", err)
+	}
 	fmt.Fprintf(w, "Installed %s %s (%s). In your program: import %s\n", name, got, strings.Join(names, ", "), name)
 	return 0
 }

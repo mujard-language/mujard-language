@@ -71,6 +71,7 @@ Ordinary names everywhere except in the position shown.
 | `start` | after `at` |
 | `fast` | after an event in an `on` header |
 | `test` `limit` `safe_state` `control` | at the start of a top-level line |
+| `ota` | at the start of a top-level line, before `every` |
 | `to` | in a `limit` line |
 | `print` `expect` | at the start of a statement (they take a value without parentheses) |
 | `mod` | between two values (the remainder operator) |
@@ -167,7 +168,7 @@ top_item       = use_line | import_line | const_decl | var_decl | saved_decl
                | device_decl | fn_decl | struct_decl | enum_decl
                | event_block | task_decl
                | safe_block | test_block | limit_line | control_line
-               | needs_line | cpp_block | NEWLINE ;
+               | needs_line | ota_line | cpp_block | NEWLINE ;
 
 use_line       = "use" , ( lib_path | STRING | "idf" , STRING | "pio" , STRING )
                  , [ "version" , STRING ] , [ "as" , NAME ] , NEWLINE ;
@@ -210,6 +211,7 @@ task_decl      = "task" , NAME , [ "priority" , INT ] , [ "on" , "core" , INT ] 
 safe_block     = "safe_state" , ":" , block ;
 test_block     = "test" , STRING , ":" , block ;
 limit_line     = "limit" , postfix , "to" , expr , NEWLINE ;      (* 'to' is a context word here *)
+ota_line       = "ota" , "every" , expr , NEWLINE ;              (* ota every 1 h - 'ota' is a context word here *)
 control_line   = "control" , STRING , "," , NAME , [ "," , expr , [ "," , expr ] ] , NEWLINE ;
 cpp_block      = "cpp" , ":" , RAW_BLOCK ;           (* the indented lines, passed through as written *)
 
@@ -516,9 +518,13 @@ runs on with garbage, and never simply crashes.
 - `power.sleep(t[, wake_on: event])` stops the **whole program** (every block, task and timer) for up to `t`, or until
   the event. Time asleep counts as time passed: `every` blocks that were due run once on waking and the skipped ones
   are counted in `board.overruns`. It is meant for programs where nothing else needs to run.
-- `power.deep_sleep(t)` does not return. The board restarts on waking and `at start` blocks run again. On targets
-  that distinguish sleep wake-ups `board.reset_reason` is `wake`; AVR wakes through its watchdog and reports
-  `watchdog`.
+- `power.deep_sleep(t[, wake_on: event])` does not return. The board restarts on waking and `at start` blocks run
+  again. On targets that distinguish sleep wake-ups `board.reset_reason` is `wake`; AVR wakes through its watchdog
+  and reports `watchdog`. With `wake_on:` and `t` of `0 s` there is no time limit: only the pin wakes the board
+  (where the pin can wake the chip - ESP32 RTC GPIOs, AVR interrupt pins).
+- A `wake_on:` pin wakes on its **level**, not an edge: the level the wire sits at for the event (`pressed` on a
+  pullup input is LOW). A button still held when the sleep starts wakes the board at once. ESP8266, RP2040 and the
+  ARM cores ignore `wake_on:` (timed only).
 - Before either sleep, and before `board.restart()` and `board.halt`, pending `saved var` changes are written (11).
 
 ### 6.11 Safety level
@@ -721,6 +727,23 @@ and STM32F103 - every board in the catalog is covered; a future board whose chip
 is that bit-field's mask as an int (so `regs.PORTB.set(regs.PORTB.PORTB0)` sets just that bit). A misspelt register or field (**C308**) and a literal that doesn't fit the register
 (**C327**) are compile errors. Register writes are not covered by the output lock after a halt (6.8), the same as
 `cpp:` blocks, and a write/set/clear on a GPIO port register that drives a declared pin warns (**W616**).
+
+**Soft power.** `use mujard.softpower` gives the program a laptop-style power button: hold the watched pin
+for `softpower.hold_time` (2 s by default) and `on softpower.off` fires once; `softpower.sleep()` inside it
+powers the chip down until the next press, when the board cold-boots and `at start` runs again
+(`board.reset_reason` is `wake` where the chip can tell). This is a **deep sleep, not a power cut** - the
+board stays powered, so `softpower.outputs(...)` names the pins and pin groups (a TFT backlight, a buzzer)
+to switch off first; they are turned off right before the sleep, on every board. The watched pin must be an
+input, usually `as input pullup` (active low); on ESP32 it must be an RTC-capable GPIO that isn't a
+strapping pin, on AVR one of the board's interrupt pins - anything else still holds-to-off but can't wake
+on a press, which the compiler warns about (**W624**), and `softpower.sleep()` then sleeps a timed hour instead.
+(ESP32 GPIO 34-39 can wake but have no internal pull-up: `pullup` does nothing there, so they need an external
+resistor.) `softpower.sleep()` waits for the button's release (at most 10 s) before sleeping, because the wake
+is a level. Boards that can't wake on a pin at all (ESP8266,
+RP2040, the ARM cores) degrade: ESP8266 sleeps for a timed hour by default, the rest restart after the
+off-sequence - `softpower.sleep_mode` reports which ran (`deep`, `timed`, `restart`, **W625**), and
+`on softpower.off` with no `softpower.watch(pin)` never fires (**W626**). `softpower.sleep(time)` takes an
+optional bound like `power.deep_sleep`.
 
 ### 10.5 Drivers: `needs`
 A driver is a module that speaks to one part (a sensor, a display, a motor board). It says once what it asks of the
@@ -942,6 +965,8 @@ match the code and the message text; `{…}` parts are filled in.
 | C331 | The module '{mod}' needs pin '{pin}'. Say which: import {mod}({pin}: pin N). |
 | C332 | The module '{mod}' doesn't ask for a pin '{pin}'. The pins it needs: {list}. |
 | C333 | 'needs pin {pin}' is for driver modules: the program that imports one gives it its pins. |
+| C334 | 'ota every' needs Wi-Fi: connect with wifi.connect(secret("...")) so the board can reach the server. |
+| C335 | There is already an 'ota every' line (line {line}). A program checks for updates on one period. |
 
 Unknown names and members add "Did you mean '{suggestion}'?" when a close match exists.
 
@@ -963,6 +988,7 @@ Unknown names and members add "Did you mean '{suggestion}'?" when a close match 
 | B413 | mujard.regs doesn't describe the {board}'s registers yet (chip {chip}). |
 | B414 | '{a}' and '{b}' both need the {board}'s {timer} interrupt, so the program can't be built. Use only one of them on this board. |
 | B415 | {who} needs {cap}, and the {board} doesn't have it. |
+| B416 | The {board} can't update itself over the air. 'ota every' works on the ESP32 family, the ESP8266 and the Pico W. |
 
 ### Units (U5xx)
 | Code | Message |
@@ -996,6 +1022,9 @@ Unknown names and members add "Did you mean '{suggestion}'?" when a close match 
 | W621 | '{what}' from a secondary core isn't synchronized on the {board}: the board's driver for it isn't safe to share between cores. Keep it on the main core. |
 | W622 | '{what}' writes to flash on the {board}, and the other core keeps running while flash is programmed - that can crash the board. Do it on the main core. |
 | W623 | Pins {a} and {b} share PWM slice {slice} on the {board} - a slice has one frequency, so tone({af}) and tone({bf}) can't both hold. Use the same frequency or different pins. |
+| W624 | Pin {p} can't wake the {board} from sleep, so softpower's hold still works but the next press won't - use one of {list}. |
+| W625 | The {board} can't wake on a button press: softpower.sleep() does a {mode} instead. |
+| W626 | 'on softpower.off' never fires: nothing calls softpower.watch(pin) in this program. |
 
 ---
 
@@ -1116,7 +1145,7 @@ Capacities in lists (`list[int, 16]`) are defaults chosen here; confirm them in 
 | 79 | `http.get` / `http.post` | url text; data | Reply (`ok status text json`) | task; waits up to 5 s and pauses the program meanwhile; `http://` and `https://` - https runs only with the certificate checked (the ESP32 core's CA bundle; built-in roots on ESP8266/RP2040) and gives `status -1` where the check can't run |
 | 80-81 | `mqtt.connect` `mqtt.publish` `mqtt.subscribe`, event `mqtt.message as m` (`m.topic`, `m.text`) | host, `user:`, `password:`; topic, value; topic | nothing | any; `use mujard.mqtt`; MQTT 3.1.1, QoS 0, port 1883; never waits: connects in the background, keeps 4 publishes while down, re-subscribes after a reconnect |
 | 82 | `power.sleep` | time; `wake_on:` event | nothing | any; pauses the whole program (6.10) |
-| 83 | `power.deep_sleep` | time | does not return | any |
+| 83 | `power.deep_sleep` | time; `wake_on:` event | does not return | any; `0 s` + `wake_on:` = until the pin (6.10) |
 | 84-85 | `battery_on(analog pin, divider:, type:)`: `percent`, `volts` | pin, number, BatteryType | device; ratio, voltage | top; any |
 | 86 | `expect` | condition; optional message; `halt:` bool | nothing | statement |
 | 87 | `limit` | device, range | | top |
@@ -1128,6 +1157,7 @@ Capacities in lists (`list[int, 16]`) are defaults chosen here; confirm them in 
 | 104 | `on bus.message` | | event | runs for each received frame |
 | 105 | `ble.start` / `ble.send` | name: text; text | nothing; bool | `use mujard.ble`; advertises, notifies the connected central |
 | 106 | `ble.read_line` / `ble.connected` | | `text?`; bool | the next received line or none; whether a central is connected |
+| 107 | `ota every` | time (checked at least once a minute at most) | | top, one per program; needs `wifi.connect` (**C334**); ESP32 family, ESP8266, Pico W (**B416**); the board installs a build its owner sent only after checking its SHA-256, the account's ECDSA P-256 signature over the image and its version, and that the version is newer - otherwise it keeps the program it has; a local build without the server's OTA secrets compiles it to nothing |
 | 107 | `on ble.line` | | event | runs for each received line |
 | 108 | `ethernet.start` / `ethernet.connected` / `ethernet.ip` | | nothing; bool; text | `use mujard.ethernet`; classic ESP32's EMAC |
 | 109 | `on ethernet.joined` / `on ethernet.lost` | | event | wire came up / went down |
@@ -1136,6 +1166,8 @@ Capacities in lists (`list[int, 16]`) are defaults chosen here; confirm them in 
 | 112 | `every ... on core N` | | block | run the block on a secondary core (every/after/when) |
 | 113 | `t.every` / `t.freq` / `t.once` / `t.start` / `t.stop` | period; hz; period | nothing | `use mujard.timer`; arm a hardware timer |
 | 114 | `on t.tick` / `t.elapsed` | | event; time | each timer fire; µs running |
+| 115 | `softpower.watch` / `softpower.outputs` / `softpower.sleep` | input device; output/pwm/pin-group devices...; time? | nothing | `use mujard.softpower`; hold-to-off button, pins off before sleep, deep sleep until the next press (10.4) |
+| 116 | `softpower.hold_time` / `softpower.sleep_mode` / `on softpower.off` | | time (settable); text; event | hold length (2 s); `deep`/`timed`/`restart`; fires once per completed hold |
 | 90-93 | `pretend` `advance` `notified` `printed` | value; time; text; text | nothing; nothing; bool; bool | test |
 | 94-97 | `length` `contains` `starts_with` `ends_with` `split` `to_number` | text; text; text; text; text; | int; bool; bool; bool; `list[text, 8]`; `number?` | any |
 | 98-100 | `bit` `set_bit` `clear_bit` `toggle_bit` `bytes` | int | bool; int; int; int; `list[byte, 4]` | any |

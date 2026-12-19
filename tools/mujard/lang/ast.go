@@ -141,6 +141,13 @@ type SpecialBlock struct {
 	Body *Block
 }
 
+// OtaDecl: ota every 1 h - the board checks its account's server on that period for a newer build of this program its owner
+// sent it, and installs it only after checking hash, signature and version itself (runtime/mujard_ota.h; backend src/Ota.php).
+type OtaDecl struct {
+	At    Pos
+	Every Node
+}
+
 // LimitDecl: limit motor to 0..80 %
 type LimitDecl struct {
 	At     Pos
@@ -389,6 +396,7 @@ func (n *EventBlock) Start() Pos   { return n.At }
 func (n *TaskDecl) Start() Pos     { return n.At }
 func (n *SpecialBlock) Start() Pos { return n.At }
 func (n *LimitDecl) Start() Pos    { return n.At }
+func (n *OtaDecl) Start() Pos      { return n.At }
 func (n *ControlDecl) Start() Pos  { return n.At }
 func (n *CppBlock) Start() Pos     { return n.At }
 func (n *Block) Start() Pos        { return n.At }

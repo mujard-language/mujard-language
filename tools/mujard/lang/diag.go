@@ -85,6 +85,8 @@ var catalogue = map[string]string{
 	"C331": "The module '{mod}' needs pin '{pin}'. Say which: import {mod}({pin}: pin N).",
 	"C332": "The module '{mod}' doesn't ask for a pin '{pin}'. The pins it needs: {list}.",
 	"C333": "'needs pin {pin}' is for driver modules: the program that imports one gives it its pins.",
+	"C334": "'ota every' needs Wi-Fi: connect with wifi.connect(secret(\"...\")) so the board can reach the server.",
+	"C335": "There is already an 'ota every' line (line {line}). A program checks for updates on one period.",
 
 	"B401": "Unknown board '{b}'. Try uno, nano, mega, esp32, esp8266 or pico.",
 	"B402": "There's no pin {p} on the {board}.",
@@ -101,6 +103,7 @@ var catalogue = map[string]string{
 	"B413": "mujard.regs doesn't describe the {board}'s registers yet (chip {chip}).",
 	"B414": "'{a}' and '{b}' both need the {board}'s {timer} interrupt, so the program can't be built. Use only one of them on this board.",
 	"B415": "{who} needs {cap}, and the {board} doesn't have it.",
+	"B416": "The {board} can't update itself over the air. 'ota every' works on the ESP32 family, the ESP8266 and the Pico W.",
 
 	"U501": "{value} needs a unit here. Did you mean {value} {suggestion}?",
 	"U502": "Can't combine {a} and {b}: they measure different things.",
@@ -128,6 +131,9 @@ var catalogue = map[string]string{
 	"W621": "'{what}' from a secondary core isn't synchronized on the {board}: the board's driver for it isn't safe to share between cores. Keep it on the main core.",
 	"W622": "'{what}' writes to flash on the {board}, and the other core keeps running while flash is programmed - that can crash the board. Do it on the main core.",
 	"W623": "Pins {a} and {b} share PWM slice {slice} on the {board} - a slice has one frequency, so tone({af}) and tone({bf}) can't both hold. Use the same frequency or different pins.",
+	"W624": "Pin {p} can't wake the {board} from sleep, so softpower's hold still works but the next press won't - use one of {list}.",
+	"W625": "The {board} can't wake on a button press: softpower.sleep() does a {mode} instead.",
+	"W626": "'on softpower.off' never fires: nothing calls softpower.watch(pin) in this program.",
 }
 
 // diag makes a diagnostic from the catalogue. args are name, value pairs for the {name} parts.

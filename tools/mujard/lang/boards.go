@@ -215,6 +215,12 @@ func (b *Board) HasUSBDevice() bool {
 	return false
 }
 
+// HasOTA is a board that can install a new build of its program over Wi-Fi (ota every): the ESP32 family, the ESP8266 and
+// the Pico W / Pico 2 W - each core's updater keeps the old image until the new one is checked and marked to boot.
+func (b *Board) HasOTA() bool {
+	return b.Wifi && (b.IsESP() || b.Name == "picow" || b.Name == "pico2w")
+}
+
 // HasEthernet is an on-chip Ethernet MAC. It does not promise a PHY, magnetics or a connector on the board.
 func (b *Board) HasEthernet() bool { return b.Family == "ESP32" }
 

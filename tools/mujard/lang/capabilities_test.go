@@ -102,7 +102,7 @@ func TestCapabilityLevels(t *testing.T) {
 
 // TestMulticoreFoundation: the checker knows which chips really have a second usable core. 'on core N' gives it a
 // backend on the 2-core boards (ESP32's pinned tasks, RP2040/RP2350's multicore_launch_core1); the build matrix
-// proved it on ESP32, the rest stay unproven until their build matrix run.
+// builds the two-core sample on every two-core board (ESP32, ESP32-S3, Pico, Pico W, RP2350 since 2026-11-21).
 func TestMulticoreFoundation(t *testing.T) {
 	for name, want := range map[string]int{
 		"uno": 1, "esp32": 2, "esp8266": 1, "pico": 2, "rp2350usba": 2,
@@ -113,7 +113,7 @@ func TestMulticoreFoundation(t *testing.T) {
 			t.Errorf("%s cores: got %d, want %d", name, got, want)
 		}
 	}
-	for name, want := range map[string]string{"uno": LevelNone, "esp32": LevelBuild, "pico": LevelBackend, "esp32s2": LevelNone} {
+	for name, want := range map[string]string{"uno": LevelNone, "esp32": LevelBuild, "pico": LevelBuild, "rp2350usba": LevelBuild, "esp32s2": LevelNone} {
 		if got := CapabilityLevel(boards[name], "multicore"); got != want {
 			t.Errorf("%s multicore: got %q, want %q", name, got, want)
 		}
@@ -128,8 +128,8 @@ func TestMulticoreFoundation(t *testing.T) {
 	if _, diags := CheckSource("board uno\nneeds multicore\n"); FirstError(diags) == nil || FirstError(diags).Code != "B415" {
 		t.Errorf("an Uno doesn't have a second core: %v", diags)
 	}
-	if _, diags := CheckSource("board pico\nneeds multicore\n"); FirstError(diags) != nil || !hasDiag(diags, "W618") {
-		t.Errorf("a Pico has the cores, but no backend proof yet: %v", diags)
+	if _, diags := CheckSource("board pico\nneeds multicore\n"); FirstError(diags) != nil || hasDiag(diags, "W618") {
+		t.Errorf("a Pico has the cores and the build matrix proof (no W618): %v", diags)
 	}
 }
 

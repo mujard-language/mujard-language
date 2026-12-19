@@ -1,0 +1,16 @@
+# Optional second firmware for the watchdog-reset check.
+# ~10 s after boot the task busy-loops forever, starving the watchdog -> a real
+# WDRF reset -> the telemetry event group reports "watchdog".
+# Procedure: docs/lang/TELEMETRY_VERIFICATION.md
+board uno
+
+var spins = 0
+control "Spins", spins, 0..1000000000
+
+at start:
+    watchdog(1 s)
+
+task hang:
+    wait 10 s
+    while true:
+        spins = spins + 1

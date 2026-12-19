@@ -181,6 +181,12 @@ func runBuild(args []string, w io.Writer) int {
 			sketchPath = rest[1]
 		}
 	}
+	// W1: "mujard build" with nothing else, in a project folder that has a manifest (mujard-project.json), builds for its board.
+	if board == "" && len(rest) == 0 {
+		if pm, exists, err := loadProjectManifest("."); err == nil && exists {
+			board = manifestString(pm, "board")
+		}
+	}
 	if board == "" || len(rest) > 2 {
 		fmt.Fprintln(w, "Usage: mujard build <board> [sketch|folder]   e.g. mujard build nano blink.ino")
 		fmt.Fprintln(w, "Or:    mujard build <file.muj> [--board id] [--show-cpp]   (a Mujard program is compiled here first)")

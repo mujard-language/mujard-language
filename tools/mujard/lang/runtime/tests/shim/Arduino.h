@@ -25,6 +25,7 @@
 #define INPUT_PULLDOWN 3
 #define LED_BUILTIN 13
 #define MSBFIRST 1
+#define NUM_DIGITAL_PINS 20  // the Uno's pin count: the telemetry tests mirror a 328P
 
 namespace fake {
 extern uint64_t us;               // the simulated clock
@@ -32,6 +33,8 @@ extern int mode[64], level[64];   // pinMode / digitalWrite results
 extern int input[64];             // what digitalRead returns
 extern int analogIn[64];          // what analogRead returns
 extern int pwm[64];               // the last analogWrite value
+extern uint8_t mcusr;             // the reset flags app_begin would read from MCUSR
+extern float adcRefVolts;         // >0: the ADC reference voltage telemetry reports volts against
 struct ToneCall {
     int pin;
     unsigned freq;

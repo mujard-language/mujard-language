@@ -1,0 +1,40 @@
+# sample: a laptop-style power button - hold to sleep, the next press wakes the board
+board esp32
+use mujard.softpower
+
+power_btn = pin 14 as input pullup   # the dev kit's power button: GPIO14, RTC-capable
+backlight  = pin 4 as output
+buzzer     = pin 16 as output
+
+var down = false
+
+at start:
+    softpower.hold_time = 500 ms    # a quicker hold for the test; 2 s is the default
+    softpower.watch(power_btn)
+    softpower.outputs(backlight, buzzer)
+    backlight.on()
+    buzzer.on()
+
+on softpower.off:
+    down = true
+    print "powering down"
+    softpower.sleep()               # deep sleep; the next press on power_btn wakes the board
+
+test "a short press doesn't power off":
+    power_btn.pretend(1)
+    advance(300 ms)
+    expect not down, "300 ms is under the 500 ms hold"
+    power_btn.pretend(0)
+    advance(100 ms)
+
+test "holding the button powers down once and switches the outputs off":
+    power_btn.pretend(1)
+    advance(600 ms)
+    power_btn.pretend(0)
+    advance(100 ms)
+    expect down, "the hold should have fired softpower.off"
+    expect printed "powering down", "the off block should have run"
+    expect not backlight.read(), "the backlight is off before sleep"
+    expect not buzzer.read(), "the buzzer is off before sleep"
+    expect softpower.sleep_mode == "deep", "an ESP32 sleeps for real"
+    expect softpower.hold_time == 500 ms, "the hold time is what at start set"

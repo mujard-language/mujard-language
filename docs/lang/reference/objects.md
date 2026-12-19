@@ -266,7 +266,7 @@
 
 | Member | Kind | Signature |
 |---|---|---|
-| `deep_sleep` | method | `deep_sleep(time)` |
+| `deep_sleep` | method | `deep_sleep(time, wake_on?)` |
 | `sleep` | method | `sleep(time, wake_on?)` |
 
 ## `pwm`
@@ -340,6 +340,17 @@
 | Member | Kind | Signature |
 |---|---|---|
 | `write` | method | `write(bits)` |
+
+## `softpower`
+
+| Member | Kind | Signature |
+|---|---|---|
+| `hold_time` | field | `hold_time: time` |
+| `off` | event | `off` |
+| `outputs` | method | `outputs(device)` |
+| `sleep` | method | `sleep(time?)` |
+| `sleep_mode` | field | `sleep_mode: text` |
+| `watch` | method | `watch(pin)` |
 
 ## `spi`
 

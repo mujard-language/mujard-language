@@ -45,8 +45,8 @@ func loadSamples(t testing.TB, kind string) []sample {
 
 func TestOkSamplesLexClean(t *testing.T) {
 	samples := loadSamples(t, "ok")
-	if len(samples) != 42 {
-		t.Errorf("expected 42 ok samples, found %d", len(samples))
+	if len(samples) != 43 {
+		t.Errorf("expected 43 ok samples, found %d", len(samples))
 	}
 	for _, s := range samples {
 		toks, errs := Lex(s.src)

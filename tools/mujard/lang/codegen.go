@@ -14,7 +14,7 @@ import (
 
 // The runtime the generated C++ links against; copied next to every generated sketch.
 //
-//go:embed runtime/mujard_rt.h runtime/mujard_rt.cpp runtime/mujard_servo.h runtime/mujard_ultrasonic.h runtime/mujard_i2c.h runtime/mujard_shift.h runtime/mujard_uart.h runtime/mujard_can.h runtime/mujard_ble.h runtime/mujard_ethernet.h runtime/mujard_usb.h runtime/mujard_timer.h runtime/mujard_queue.h runtime/mujard_store.h runtime/mujard_wifi.h runtime/mujard_clock.h runtime/mujard_http.h runtime/mujard_mqtt.h runtime/mujard_spi.h runtime/mujard_rtc.h runtime/mujard_test.h runtime/mujard_test.cpp
+//go:embed runtime/mujard_rt.h runtime/mujard_rt.cpp runtime/mujard_servo.h runtime/mujard_ultrasonic.h runtime/mujard_i2c.h runtime/mujard_shift.h runtime/mujard_uart.h runtime/mujard_can.h runtime/mujard_ble.h runtime/mujard_ethernet.h runtime/mujard_usb.h runtime/mujard_timer.h runtime/mujard_queue.h runtime/mujard_store.h runtime/mujard_wifi.h runtime/mujard_clock.h runtime/mujard_http.h runtime/mujard_mqtt.h runtime/mujard_ota.h runtime/mujard_spi.h runtime/mujard_rtc.h runtime/mujard_softpower.h runtime/mujard_test.h runtime/mujard_test.cpp
 var runtimeFS embed.FS
 
 // Sketch is a generated Arduino sketch: file name -> content, plus the board it is for.
@@ -172,6 +172,7 @@ type gen struct {
 	// the app built-ins (appgen.go)
 	usesApp       bool
 	usesNotify    bool // a notify runs: with Wi-Fi the sketch also pulls mujard_http.h for the account path
+	usesOta       bool // an 'ota every' line: the sketch pulls mujard_http.h and mujard_ota.h
 	rawCpp        bool // a cpp: block: hand-written C++ may call any of the runtime, so none of it is switched off
 	controlLabels []string
 	askIDs        map[*Call]int
@@ -197,6 +198,8 @@ type gen struct {
 	inTestBody bool
 	usesBle    bool // 'use mujard.ble' actually called: the Pico W needs its Bluetooth stack in the FQBN
 	tests      []TestInfo
+
+	spOutputs []Node // softpower.outputs(...) devices, switched off by the next softpower.sleep() (spec 10.4)
 }
 
 // savedVar is a 'saved var' to register, with the module it came from ("" = the program's own).
@@ -545,8 +548,12 @@ func generateSketch(f *File, info *Info, srcName string, testMode bool) (*Sketch
 	}
 	// notify can reach the account through the server when the program is on Wi-Fi and the build carries
 	// a notify key - that path lives in mujard_http.h (a program that already 'use's it has it already).
-	if g.usesNotify && info.Libs["wifi"] && !info.Libs["http"] {
+	if (g.usesNotify || g.usesOta) && info.Libs["wifi"] && !info.Libs["http"] {
 		g.head.add(0, "#include \"mujard_http.h\"")
+	}
+	// ota every: the board-side updater (it needs the build's MUJARD_OTA_* secrets; without them it compiles to nothing).
+	if g.usesOta {
+		g.head.add(0, "#include \"mujard_ota.h\"")
 	}
 	// The program lives in its own namespace: inside it, the program's names win over anything a core or library
 	// declares globally (an ESP32 sketch couldn't otherwise have a variable called 'open', 'time' or 'connect').
@@ -579,8 +586,11 @@ func generateSketch(f *File, info *Info, srcName string, testMode bool) (*Sketch
 	if !info.Libs["wifi"] && (info.Libs["clock"] || info.Libs["http"] || info.Libs["mqtt"] || info.Libs["ethernet"]) {
 		need = append(need, "mujard_wifi.h") // they include it (mujard_ethernet.h for net_up())
 	}
-	if g.usesNotify && info.Libs["wifi"] && !info.Libs["http"] {
-		need = append(need, "mujard_http.h") // notify to the account (Phase 9)
+	if (g.usesNotify || g.usesOta) && info.Libs["wifi"] && !info.Libs["http"] {
+		need = append(need, "mujard_http.h") // notify to the account (Phase 9), the OTA updater's connection
+	}
+	if g.usesOta {
+		need = append(need, "mujard_ota.h")
 	}
 	if testMode {
 		need = append(need, "mujard_test.h", "mujard_test.cpp")
@@ -664,7 +674,7 @@ func (g *gen) run() {
 			case "mujard":
 				lib := strings.TrimPrefix(d.Path, "mujard.")
 				switch lib {
-				case "servo", "ultrasonic", "i2c", "spi", "rtc", "shift", "uart", "can", "ble", "ethernet", "usb", "timer", "queue", "mqtt", "math", "regs":
+				case "servo", "ultrasonic", "i2c", "spi", "rtc", "shift", "uart", "can", "ble", "ethernet", "usb", "timer", "queue", "mqtt", "math", "regs", "softpower":
 				default:
 					g.later(d.At, "mujard."+lib, phaseLibs)
 				}
@@ -685,6 +695,24 @@ func (g *gen) run() {
 			g.blockNames[d.Name] = "mujard_task_" + d.Name
 		}
 	}
+	// softpower.outputs(...) is configuration, not a point-in-time call: collect its devices up front so
+	// every softpower.sleep() switches them off first, wherever in the program they were named (spec 10.4).
+	// walkTree visits a node stored in an interface twice, so each call is taken once (seen).
+	seenOutputs := map[*Call]bool{}
+	walkTree(f, func(n Node) {
+		c, ok := n.(*Call)
+		if !ok || seenOutputs[c] {
+			return
+		}
+		seenOutputs[c] = true
+		if m, ok := c.Fn.(*Member); ok {
+			if id, ok := m.X.(*Ident); ok && id.Name == "softpower" && m.Name == "outputs" {
+				for _, a := range c.Args {
+					g.spOutputs = append(g.spOutputs, a.Value)
+				}
+			}
+		}
+	})
 	g.findVolatiles()
 	g.head.add(0, "")
 	g.head.add(0, "const char* mujard::board_name() { return %q; }", g.board.Display)
@@ -858,6 +886,9 @@ func (g *gen) run() {
 			schedule(3, d.Priority, func() { g.task(d) })
 		case *LimitDecl:
 			g.limit(d)
+		case *OtaDecl:
+			g.usesOta = true
+			g.setup.add(d.At.Line, "    mujard::ota_every(%s);", g.period(d.Every))
 		case *CppBlock:
 			g.rawCpp = true
 			for _, l := range strings.Split(strings.TrimRight(d.Code, "\n"), "\n") {
@@ -1317,7 +1348,7 @@ func (g *gen) device(d *DeviceDecl) {
 }
 
 // runtimeLibs are the 'use mujard.<lib>' libraries with a runtime header (mujard_<lib>.h).
-var runtimeLibs = []string{"servo", "ultrasonic", "i2c", "spi", "rtc", "shift", "uart", "can", "ble", "ethernet", "usb", "timer", "queue", "store", "wifi", "clock", "http", "mqtt"}
+var runtimeLibs = []string{"servo", "ultrasonic", "i2c", "spi", "rtc", "shift", "uart", "can", "ble", "ethernet", "usb", "timer", "queue", "store", "wifi", "clock", "http", "mqtt", "softpower"}
 
 // batteryTypes and resetReasons are the built-in enums' runtime constants (spec 4.6).
 var batteryTypes = map[string]string{"lipo_1s": "mujard::BAT_LIPO_1S", "aa_x3": "mujard::BAT_AA_X3", "aa_x4": "mujard::BAT_AA_X4"}
@@ -1950,13 +1981,18 @@ func (g *gen) coreBlock(d *EventBlock) {
 	fn := g.id("coreFn")
 	g.fns.add(d.At.Line, "static void %s(void*) {", fn)
 	// Before the loop runs any user code: let the peer core lock this one out during a flash commit (RP).
-	g.fns.add(1, "    mujard::coreInitFlashSafe();")
-	g.fns.add(1, "for (;;) {")
-	g.fns.add(2, "    if (mujard::stopping()) break;  // halted: secondary cores stop too (spec 6.7)")
-	g.fns.add(2, "if (%s) {", gate)
+	g.fns.add(d.At.Line, "    mujard::coreInitFlashSafe();")
+	g.fns.add(d.At.Line, "    for (;;) {")
+	g.fns.add(d.At.Line, "        if (mujard::stopping()) break;  // halted: secondary cores stop too (spec 6.7)")
+	g.fns.add(d.At.Line, "        if (%s) {", gate)
 	g.block(&g.fns, d.Body, 3)
-	g.fns.add(2, "}")
-	g.fns.add(1, "}")
+	g.fns.add(d.At.Line, "        }")
+	// A timer block rests a tick between checks instead of spinning the core. A 'when' keeps polling flat out: it watches
+	// for an edge, and a 1 ms rest could miss a short pulse.
+	if d.Kind != "when" {
+		g.fns.add(d.At.Line, "        mujard::coreIdle();")
+	}
+	g.fns.add(d.At.Line, "    }")
 	g.fns.add(0, "}")
 	g.coreLaunch(d.At, fn, d.Priority, d.Core)
 }
@@ -2130,6 +2166,11 @@ func (g *gen) onEvent(d *EventBlock) {
 		g.block(&g.loop, d.Body, 3)
 		g.loop.add(0, "        }")
 		g.loop.add(0, "    }")
+	case xt.K == TObject && xt.Name == "softpower" && mem.Name == "off":
+		// the hold-to-off button reached hold_time (spec 10.4); fires once per press
+		g.loop.add(line, "    if (mujard::softpower_rt.off()) {")
+		g.block(&g.loop, d.Body, 2)
+		g.loop.add(0, "    }")
 	case xt.K == TObject && xt.Name == "can" && mem.Name == "message":
 		v := "mujard_can_message"
 		if d.As != "" {
@@ -2210,11 +2251,13 @@ func (g *gen) task(d *TaskDecl) {
 	fn := g.id("coreTask")
 	g.fns.add(d.At.Line, "static void %s(void*) {", fn)
 	// Before the loop runs any user code: let the peer core lock this one out during a flash commit (RP).
-	g.fns.add(1, "    mujard::coreInitFlashSafe();")
-	g.fns.add(1, "for (;;) {")
-	g.fns.add(2, "    if (mujard::stopping()) break;  // halted: secondary cores stop too (spec 6.7)")
-	g.fns.add(2, "%s.run();", obj)
-	g.fns.add(1, "}")
+	g.fns.add(d.At.Line, "    mujard::coreInitFlashSafe();")
+	g.fns.add(d.At.Line, "    for (;;) {")
+	g.fns.add(d.At.Line, "        if (mujard::stopping()) break;  // halted: secondary cores stop too (spec 6.7)")
+	g.fns.add(d.At.Line, "        %s.run();", obj)
+	// run() only returns at a wait (or when the task ends): rest a tick instead of spinning the core until it is due.
+	g.fns.add(d.At.Line, "        mujard::coreIdle();")
+	g.fns.add(d.At.Line, "    }")
 	g.fns.add(0, "}")
 	g.coreLaunch(d.At, fn, d.Priority, d.Core)
 }
@@ -3471,7 +3514,9 @@ func (g *gen) site(class string) string {
 }
 
 // powerCall: power.sleep(t[, wake_on: pin-event]) and power.deep_sleep(t) (spec 6.10). The wake
-// pin's edge is worked out here: a pullup input is active-low, so 'pressed' is FALLING on it.
+// level is worked out here: the runtime wants the level the pin sits at for the event (HIGH/LOW -
+// ESP32 wakeup is level-triggered, and AVR's attachInterrupt gets the matching edge in avrSleep),
+// so a pullup input's 'pressed' wakes on LOW.
 func (g *gen) powerCall(c *Call, mem *Member) string {
 	t := "0"
 	var wake Node
@@ -3483,7 +3528,7 @@ func (g *gen) powerCall(c *Call, mem *Member) string {
 			t = g.expr(a.Value)
 		}
 	}
-	pin, mode := "-1", "0"
+	pin, level := "-1", "0"
 	if wake != nil {
 		m, ok := wake.(*Member)
 		if !ok {
@@ -3494,26 +3539,60 @@ func (g *gen) powerCall(c *Call, mem *Member) string {
 			return g.later(wake.Start(), "wake_on "+m.Name, phaseLater)
 		}
 		pin = g.expr(m.X) + ".pin()"
+		low := false // the wire is LOW while the input reads active (a pulled-up button)
+		if id, ok := m.X.(*Ident); ok {
+			if dev := g.devices[id.Name]; dev != nil {
+				low = hasOpt(dev.Options, "pullup") != hasOpt(dev.Options, "inverted")
+			}
+		}
 		switch m.Name {
 		case "changed":
-			mode = "CHANGE"
+			level = map[bool]string{true: "LOW", false: "HIGH"}[low] // the active level: a press wakes it
 		case "pressed", "released":
-			low := false
-			if id, ok := m.X.(*Ident); ok {
-				if dev := g.devices[id.Name]; dev != nil {
-					low = hasOpt(dev.Options, "pullup") != hasOpt(dev.Options, "inverted")
-				}
-			}
-			if (m.Name == "pressed") == low {
-				mode = "FALLING"
-			} else {
-				mode = "RISING"
-			}
+			level = map[bool]string{true: "LOW", false: "HIGH"}[(m.Name == "pressed") == low]
 		default:
 			return g.later(wake.Start(), "wake_on "+m.Name, phaseLater)
 		}
 	}
-	return fmt.Sprintf("mujard::power_%s(%s, %s, %s)", cname(mem.Name), t, pin, mode)
+	return fmt.Sprintf("mujard::power_%s(%s, %s, %s)", cname(mem.Name), t, pin, level)
+}
+
+// softpowerCall lowers softpower.watch / outputs / sleep (spec 10.4). watch arms the hold-to-off pin in
+// the runtime object; outputs only records its devices - sleep() switches them off right before the chip
+// powers down, because after deep_sleep nothing runs again (the ordering is correctness, not style).
+func (g *gen) softpowerCall(c *Call, mem *Member) string {
+	switch mem.Name {
+	case "watch":
+		return fmt.Sprintf("mujard::softpower_rt.watch(&%s)", g.expr(c.Args[0].Value))
+	case "outputs":
+		// the devices were collected in run()'s prepass; nothing is emitted at the call itself
+		return "(void)0"
+	case "sleep":
+		t := "((mujard::Time)0LL)"
+		hasTime := false
+		for _, a := range c.Args {
+			if a.Name == "" || a.Name == "time" {
+				t, hasTime = g.expr(a.Value), true
+			}
+		}
+		if !hasTime && softpowerMode(g.board) == "timed" {
+			// a board that can't wake on the pin needs a bound on its sleep or it never comes back
+			t = "((mujard::Time)3600000000LL)" // 1 h
+		}
+		var b strings.Builder
+		b.WriteString("{ ")
+		for _, n := range g.spOutputs {
+			e := g.expr(n)
+			if xt := nonOpt(g.typeOf(n)); xt.K == TDevice && xt.Name == "group" {
+				b.WriteString(fmt.Sprintf("for (auto& _spo : %s) { _spo.off(); } ", e))
+			} else {
+				b.WriteString(e + ".off(); ")
+			}
+		}
+		b.WriteString(fmt.Sprintf("mujard::softpower_rt.sleep(%s); }", t))
+		return b.String()
+	}
+	return g.later(c.At, "softpower."+mem.Name, phaseLater)
 }
 
 func rangeEnds(n Node) (lo, hi Node, incl bool, ok bool) {
@@ -3908,6 +3987,8 @@ func (g *gen) methodCall(c *Call, mem *Member) string {
 			return g.storeCall(c, mem)
 		case "power":
 			return g.powerCall(c, mem)
+		case "softpower":
+			return g.softpowerCall(c, mem)
 		}
 		return fmt.Sprintf("%s.%s(%s)", obj, g.libMemberName(xt.Name, mem.Name), args())
 	case xt.K == TInt:
@@ -4062,6 +4143,14 @@ func (g *gen) member(e *Member) string {
 				return "(mujard::store_db.pending() || mujard::saved_pending())"
 			case "failed", "committed", "last_commit":
 				return fmt.Sprintf("mujard::store_db.%s()", e.Name)
+			}
+		case "softpower":
+			switch e.Name {
+			case "hold_time":
+				return "mujard::softpower_rt.hold_time"
+			case "sleep_mode":
+				// which fallback this board's sleep() runs ("deep"/"timed"/"restart") - a literal, not state
+				return fmt.Sprintf("mujard::Text(%q)", softpowerMode(g.board))
 			}
 		case "ble":
 			if e.Name == "connected" {

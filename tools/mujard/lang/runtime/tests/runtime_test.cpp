@@ -23,6 +23,8 @@
 namespace fake {
 uint64_t us = 1;
 int mode[64], level[64], input[64], analogIn[64], pwm[64];
+uint8_t mcusr = 0x01;        // power-on reset: the usual boot flags a fresh Uno reports
+float adcRefVolts = 0;       // 0 = no known ADC reference: raw counts only, like an AREF hookup
 std::vector<ToneCall> tones;
 int noTones = 0;
 unsigned long pulseResult = 0;
@@ -360,6 +362,12 @@ int main() {
         speaker.tone(440000, 500000);
         check("tone(f) plays f millihertz", fake::tones.size() == 1 && fake::tones[0].freq == 440 && fake::tones[0].ms == 500,
               std::to_string(fake::tones.empty() ? 0 : (int)fake::tones[0].freq));
+        fake::noTones = 0;
+        speaker.stop();
+        check("stop() after a tone calls noTone", fake::noTones == 1, std::to_string(fake::noTones));
+        speaker.tone(440000, 0);  // continuous: length 0 means until stop()
+        speaker.off();            // off() goes through stop(): the tone must die with it
+        check("off() after a continuous tone calls noTone", fake::noTones == 2, std::to_string(fake::noTones));
         mujard::Out o;
         o.put("Distance ").put_qty(0.35f, mujard::D_LENGTH).end();
         check("print writes a line to the serial port", fake::serialOut == "Distance 35 cm\n", fake::serialOut);
@@ -700,6 +708,83 @@ int main() {
               "kinds=" + std::to_string(kinds) + " pressed=" + std::to_string(pressed) + " held=" + std::to_string(held) +
                   " partial=" + std::to_string(partial) + " told=" + std::to_string(told) + " rested=" + std::to_string(rested) +
                   " hello=" + hello);
+    }
+
+    // telemetry (MUJARD_APP_PROTOCOL.md "Telemetry messages"): opt-in snapshots only - pins report pad
+    // readback and direction (never the output latch), adc raw counts plus volts only with a known
+    // reference, the boot event fires once, bad commands are ignored and the rate floor holds
+    {
+        fake::serialOut.clear();
+        fake::mode[2] = INPUT_PULLUP;
+        fake::input[2] = LOW;             // the pull-up reads low: the button looks pressed
+        fake::mode[9] = OUTPUT;
+        fake::level[9] = HIGH;            // the latch drives high...
+        fake::input[9] = LOW;             // ...but the pad reads low (a short): pad readback, not the latch
+        fake::analogIn[0] = 512;
+        fake::analogIn[3] = 100;
+        fake::adcRefVolts = 5.0f;
+        fake::serialIn = "\x1fM1 telemetry\ton\tpins,adc,event\t50\n";
+        run(300000);
+        std::string on = fake::serialOut;
+        bool status = on.find("\x1fM1 telemetry\t") != std::string::npos &&
+                      on.find("\ton\tpins,adc,event\t50\n") != std::string::npos;
+        bool pins = on.find("\x1fM1 pins\t") != std::string::npos && on.find("\t2:p:0") != std::string::npos &&
+                    on.find("\t9:o:0") != std::string::npos;  // output pin reports its pad, not its latch
+        bool adc = on.find("\x1fM1 adc\t") != std::string::npos && on.find("\t0:512:2.502") != std::string::npos &&
+                   on.find("\t3:100:0.489") != std::string::npos;
+        bool ev = on.find("\x1fM1 event\t") != std::string::npos && on.find("\tboot\tmcusr=0x01") != std::string::npos;
+        // the rate floor: pins alone at 50 ms emits about 20 snapshots a second, not one per pass
+        fake::serialIn = "\x1fM1 telemetry\ton\tpins\t50\n";
+        run(100000);
+        fake::serialOut.clear();
+        run(1000000);
+        int pinMsgs = 0;
+        for (size_t pos = 0; (pos = fake::serialOut.find("\x1fM1 pins\t", pos)) != std::string::npos; pos++) pinMsgs++;
+        bool floored = pinMsgs >= 15 && pinMsgs <= 25;  // ~20 at 50 ms; every-pass emission would be ~50+
+        // malformed commands change nothing and get no status reply
+        fake::serialOut.clear();
+        fake::serialIn = "\x1fM1 telemetry\ton\tpins\t49\n"       // below the 50 ms floor
+                            "\x1fM1 telemetry\ton\tpins,pins\t50\n"  // duplicate group
+                            "\x1fM1 telemetry\ton\tbogus\t50\n"     // unknown group
+                            "\x1fM1 telemetry\toff\tpins\t0\n"      // off with groups
+                            "\x1fM1 telemetry\ton\tpins\t50\t9\n";  // extra field
+        run(300000);
+        bool noAck = fake::serialOut.find("\x1fM1 telemetry\t") == std::string::npos;
+        // without a known ADC reference volts are omitted, never fabricated
+        fake::adcRefVolts = 0;
+        fake::serialOut.clear();
+        fake::serialIn = "\x1fM1 telemetry\ton\tadc\t50\n";
+        run(300000);
+        bool rawOnly = fake::serialOut.find("\t0:512:") == std::string::npos &&
+                       fake::serialOut.find("\t0:512\t") != std::string::npos;
+        // off stops every emission and answers with the authoritative status
+        fake::serialIn = "\x1fM1 telemetry\toff\tnone\t0\n";
+        run(100000);
+        bool offAck = fake::serialOut.find("\x1fM1 telemetry\t") != std::string::npos &&
+                      fake::serialOut.find("\toff\t-\t0\n") != std::string::npos;
+        fake::serialOut.clear();
+        run(600000);
+        bool stopped = fake::serialOut.find("\x1fM1 pins\t") == std::string::npos &&
+                       fake::serialOut.find("\x1fM1 adc\t") == std::string::npos &&
+                       fake::serialOut.find("\x1fM1 event\t") == std::string::npos;
+        // a reboot re-arms telemetry off and reports the new reset flags: watchdog this time
+        fake::mcusr = 0x08;  // WDRF
+        fake::serialOut.clear();
+        mujard::app_begin("fan.muj", 0x1a2b3c4du);
+        bool rebootOff = fake::serialOut.find("\toff\t-\t0\n") != std::string::npos;
+        fake::serialIn = "\x1fM1 telemetry\ton\tevent\t50\n";
+        run(300000);
+        bool watchdog = fake::serialOut.find("\x1fM1 event\t") != std::string::npos &&
+                        fake::serialOut.find("\twatchdog\tmcusr=0x08") != std::string::npos;
+        fake::serialIn = "\x1fM1 telemetry\toff\tnone\t0\n";
+        run(100000);
+        check("telemetry: status, pad-readback pins, adc volts only with a reference, boot/watchdog events, rate floor, malformed ignored",
+              status && pins && adc && ev && floored && noAck && rawOnly && offAck && stopped && rebootOff && watchdog,
+              "status=" + std::to_string(status) + " pins=" + std::to_string(pins) + " adc=" + std::to_string(adc) +
+                  " ev=" + std::to_string(ev) + " floored=" + std::to_string(floored) + " msgs=" + std::to_string(pinMsgs) +
+                  " noAck=" + std::to_string(noAck) + " rawOnly=" + std::to_string(rawOnly) +
+                  " offAck=" + std::to_string(offAck) + " stopped=" + std::to_string(stopped) +
+                  " rebootOff=" + std::to_string(rebootOff) + " watchdog=" + std::to_string(watchdog) + " on=" + on);
     }
 
     // the Wi-Fi app socket (wifi.serve): app lines mirror to the socket, socket lines drive the app like serial's

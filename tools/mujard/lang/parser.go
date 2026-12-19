@@ -323,6 +323,12 @@ func (p *parser) topItem() Node {
 			return &SpecialBlock{At: t.Pos, Kind: "test", Name: stringText(next), Body: p.block()}
 		case t.Text == "control" && next.Kind == STRING:
 			return p.controlDecl()
+		case t.Text == "ota" && next.Is("every"): // ota every 1 h (a device called ota - 'ota = ...' - is still a device)
+			at := p.next().Pos
+			p.next()
+			d := &OtaDecl{At: at, Every: p.expr()}
+			p.endLine()
+			return d
 		case t.Text == "limit" && !next.Is("=") && next.Kind != NEWLINE:
 			return p.limitDecl()
 		case t.Text == "needs" && (next.Kind == NAME || next.Is("pin")): // a device called needs ('needs = ...') is still a device

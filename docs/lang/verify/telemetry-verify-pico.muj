@@ -1,0 +1,21 @@
+# Telemetry physical verification - flash to Arduino Uno and Nano (and any AVR).
+# Procedure and evidence template: docs/lang/TELEMETRY_VERIFICATION.md
+board pico
+
+led   = pin 13 as output
+drive = pin 7 as output        # test pin: kept HIGH; briefly short 7 to GND for the pad-readback check
+btn   = pin 2 as input pullup  # reports mode 'p'
+sense = pin 4 as input         # plain input, leave unconnected: reports mode 'i'
+
+var ticks = 0
+control "Ticks", ticks, 0..1000000
+
+every 100 ms:
+    ticks = ticks + 1
+    led.toggle()                # ~5 Hz blink: proves the program keeps running while telemetry streams
+
+every 500 ms:
+    drive.on()                  # hold the test pin HIGH
+
+every 2 s:
+    print "ticks={ticks} btn={btn.read()} sense={sense.read()}"

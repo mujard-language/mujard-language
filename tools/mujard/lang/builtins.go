@@ -276,7 +276,18 @@ var classes = map[string]class{
 	},
 	"power": {
 		"sleep":      m([]param{p("time", tTime), optp("wake_on", nil)}, tVoid),
-		"deep_sleep": m([]param{p("time", nil)}, tVoid),
+		"deep_sleep": m([]param{p("time", nil), optp("wake_on", nil)}, tVoid),
+	},
+	// A laptop-style soft power switch (mujard.softpower): watch() arms a hold-to-off button, 'on
+	// softpower.off' fires when the hold completes, sleep() powers the chip down until the next press.
+	// hold_time is the hold length (2 s), sleep_mode reports the board's fallback ("deep"/"timed"/"restart").
+	"softpower": {
+		"watch":      m([]param{p("pin", nil)}, tVoid),
+		"outputs":    {method: &fnSig{params: []param{p("device", nil)}, variadic: true, result: tVoid}},
+		"sleep":      m([]param{optp("time", tTime)}, tVoid),
+		"hold_time":  field(tTime),
+		"sleep_mode": field(tText),
+		"off":        event(),
 	},
 	// A bounded queue (mujard.queue): q = Queue(text, 8) passes values between blocks - and is the safe way to hand
 	// data between cores, where a plain global races (W620). push is false and counts a drop when full; pop gives
@@ -364,6 +375,7 @@ var globals = map[string]*global{
 	"wifi":       {class: "wifi"},
 	"store":      {class: "store"},
 	"power":      {class: "power"},
+	"softpower":  {class: "softpower", lib: "softpower"},
 	"ble":        {class: "ble", lib: "ble"},
 	"ethernet":   {class: "ethernet", lib: "ethernet"},
 	"usb":        {class: "usb", lib: "usb"},
@@ -429,4 +441,17 @@ func elemOfArg(a []*Type, i int) *Type {
 		return nonOpt(elemOf(a[i]))
 	}
 	return tAny
+}
+
+// softpowerMode is what softpower.sleep() does on this board family: a real deep sleep ("deep"), a timed
+// sleep because the chip can't wake on a pin ("timed"), or a delayed restart ("restart"). One lookup for the
+// checker's warnings and the codegen's runtime call.
+func softpowerMode(b *Board) string {
+	switch b.Arch {
+	case "esp32", "avr":
+		return "deep"
+	case "esp8266":
+		return "timed"
+	}
+	return "restart"
 }

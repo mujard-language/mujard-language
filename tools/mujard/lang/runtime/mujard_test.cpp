@@ -25,6 +25,10 @@ std::string serialOut, serialIn;
 bool wifiUp = false, netOpen = false;
 std::string netSent, netToRead;
 int netConnects = 0;
+// The telemetry runtime reads these (mujard_rt.cpp, MUJARD_HOST_TEST): a power-on boot and no known ADC reference (raw counts only),
+// the same defaults as the runtime's own host tests. Without them every 'test' block program failed to link (2026-11-27).
+uint8_t mcusr = 0x01;
+float adcRefVolts = 0;
 }  // namespace fake
 FakeSerial Serial;
 FakeWire Wire;

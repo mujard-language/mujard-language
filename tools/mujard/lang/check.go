@@ -358,6 +358,8 @@ type checker struct {
 	regsWrites []regWrite // GPIO-port register writes, for regsConflicts (W616)
 	regsNoChip bool       // the board's chip has no register table yet (B413 once)
 
+	ota *OtaDecl // the program's 'ota every' line (one per program; it needs Wi-Fi - checked once everything is seen)
+
 	waitDeps  map[*symbol][]*symbol // a fn -> the fns it calls (for wait propagation, order-free)
 	waitCalls []waitCall            // calls of user fns from outside tasks: C311 once waits are final
 
@@ -403,6 +405,9 @@ type checker struct {
 	} // the pin and frequency of a tone() call per PWM slice (RP-family, W623)
 	analogPins []analogPin // analog device/pin uses, for W615 after Wi-Fi use is known
 	siteBytes  int         // RAM kept by the call sites of smooth, peak, ... (ramEstimate)
+
+	spNoWake   bool // softpower.watch on a board that can't wake on a press (W625, once)
+	spNoWakeAt Pos
 }
 
 // pendingEnum is a bare name that might be an enum member (spec 4.6): where its C301 sits in errs, and
@@ -466,6 +471,7 @@ func (c *checker) run() {
 	c.serialBudget()
 	c.coreShareCheck()
 	c.capabilityCheck()
+	c.softpowerCheck()
 	// 3. unused globals (a module's names are its exports: the importer uses them, not the module)
 	if !c.inModule {
 		for _, it := range f.Items {
@@ -514,6 +520,10 @@ func (c *checker) propagateWaits() {
 		if wc.sym.waits {
 			c.errorf("C311", wc.at, "call", wc.callee)
 		}
+	}
+	// ota every needs the board on Wi-Fi to reach the server; the wifi.connect may come anywhere in the program.
+	if c.ota != nil && !c.libs["wifi"] {
+		c.errorf("C334", c.ota.At)
 	}
 }
 
@@ -1263,6 +1273,16 @@ func (c *checker) topItem(it Node) {
 		}
 		cx.block = d.Kind
 		c.block(d.Body, newScope(c.global), cx)
+	case *OtaDecl:
+		c.expect(d.Every, c.expr(d.Every, c.global, cx), tTime)
+		switch {
+		case c.ota != nil:
+			c.errorf("C335", d.At, "line", strconv.Itoa(c.ota.At.Line))
+		case c.board != nil && !c.board.HasOTA():
+			c.errorf("B416", d.At, "board", c.board.Display)
+		default:
+			c.ota = d
+		}
 	case *LimitDecl:
 		t := c.expr(d.Target, c.global, cx)
 		r := c.expr(d.Range, c.global, cx)
@@ -1787,6 +1807,9 @@ func (c *checker) assign(s *AssignStmt, sc *scope, cx ctx) {
 	default:
 		if mem, ok := s.Target.(*Member); ok {
 			c.shareRecv(mem.X, sc, s.At, cx.core)
+			if id, ok := mem.X.(*Ident); ok && id.Name == "softpower" && mem.Name != "hold_time" {
+				c.errorf("C306", mem.At, "name", "softpower."+mem.Name) // sleep_mode reports the board; it isn't settable
+			}
 			if mt := c.expr(mem.X, sc, cx); mt.K == TObject && strings.HasPrefix(mt.Name, "mod:") {
 				// motors.x = ...: only a module's vars may change
 				if mc := c.mods[strings.TrimPrefix(mt.Name, "mod:")]; mc != nil && !mc.failed {
@@ -2835,6 +2858,9 @@ func (c *checker) call(e *Call, sc *scope, cx ctx) *Type {
 		}
 	}
 	args := c.args(e, sig.params, sig.variadic, callee, sc, cx)
+	if strings.HasPrefix(callee, "softpower.") {
+		c.softpowerCall(e, callee, args)
+	}
 	if g := globals[callee]; g != nil && g.fn == sig {
 		c.siteBytes += siteMemory[callee] // each call site of smooth, peak, ... keeps its own memory (spec 6.9)
 	}
@@ -3017,3 +3043,150 @@ func (c *checker) structCall(e *Call, sym *symbol, owner *checker, sc *scope, cx
 
 // String helps debugging: "C303 at 4:5".
 func (d Diagnostic) Short() string { return fmt.Sprintf("%s at %s", d.Code, d.Pos) }
+
+// ---- mujard.softpower: the laptop-style power switch (spec 10.4)
+
+// softpowerCall checks a softpower.* call's arguments beyond the signature: watch wants a single input
+// device, outputs wants output/pwm/pin-group devices, and a watched pin gets the board's wake rules.
+func (c *checker) softpowerCall(e *Call, callee string, argTypes []*Type) {
+	if c.board == nil {
+		return
+	}
+	switch callee {
+	case "softpower.watch":
+		if len(e.Args) != 1 || len(argTypes) != 1 {
+			return // the signature check already reported it
+		}
+		t := nonOpt(argTypes[0])
+		if t.K != TDevice || t.Name != "input" {
+			c.errorf("C303", e.Args[0].Value.Start(), "want", "an input pin device", "got", describe(t))
+			return
+		}
+		if id, ok := e.Args[0].Value.(*Ident); ok {
+			c.softpowerWatchPin(id.Name, e.Args[0].Value.Start())
+		}
+	case "softpower.outputs":
+		for i, a := range e.Args {
+			if i >= len(argTypes) {
+				break
+			}
+			t := nonOpt(argTypes[i])
+			if t.K == TDevice && (t.Name == "output" || t.Name == "pwm" ||
+				(t.Name == "group" && t.Elem != nil && (t.Elem.Name == "output" || t.Elem.Name == "pwm"))) {
+				continue
+			}
+			c.errorf("C303", a.Value.Start(), "want", "an output, pwm or pin-group device", "got", describe(t))
+		}
+	}
+}
+
+// softpowerWatchPin applies the board's wake rules to the watched pin: on ESP32 the pin must be RTC-capable
+// (and not a strapping pin), on AVR it must be an interrupt pin - either way the hold still works, only
+// press-to-wake is at stake, so these are warnings (W624), never errors.
+func (c *checker) softpowerWatchPin(name string, at Pos) {
+	pin, ok := c.devicePin(name)
+	if !ok {
+		return
+	}
+	switch c.board.Arch {
+	case "esp32":
+		var usable []int
+		for _, p := range softpowerRtcPins(c.board.Family) {
+			if !has(c.board.Strapping, p) {
+				usable = append(usable, p)
+			}
+		}
+		if !has(usable, pin) {
+			c.errorf("W624", at, "p", c.board.PinLabel(pin), "board", c.board.Display, "list", c.board.PinList(usable))
+		}
+	case "avr":
+		var ints []int
+		for _, p := range c.board.ValidPins {
+			if c.board.CanInterrupt(p) {
+				ints = append(ints, p)
+			}
+		}
+		if !c.board.CanInterrupt(pin) {
+			c.errorf("W624", at, "p", c.board.PinLabel(pin), "board", c.board.Display, "list", c.board.PinList(ints))
+		}
+	default:
+		// esp8266, rp2040 and the ARM cores: no press-to-wake at all (W625, once per program).
+		if !c.spNoWake {
+			c.spNoWake, c.spNoWakeAt = true, at
+		}
+	}
+}
+
+// softpowerCheck runs once everything is known: W625 when the board can't wake on a press at all, W626 when
+// 'on softpower.off' has no softpower.watch(pin) to fire it. Modules count: a watch in a driver still arms it.
+func (c *checker) softpowerCheck() {
+	if c.inModule || c.board == nil || !c.libs["softpower"] {
+		return
+	}
+	if c.spNoWake {
+		fallback := "restart"
+		if softpowerMode(c.board) == "timed" {
+			fallback = "timed sleep"
+		}
+		c.errorf("W625", c.spNoWakeAt, "board", c.board.Display, "mode", fallback)
+	}
+	watched, hasOff := false, false
+	var offAt Pos
+	files := []*File{c.file}
+	for _, mc := range c.mods {
+		if mc != nil && mc.file != nil {
+			files = append(files, mc.file)
+		}
+	}
+	for _, f := range files {
+		walkTree(f, func(n Node) {
+			switch d := n.(type) {
+			case *Call:
+				if m, ok := d.Fn.(*Member); ok {
+					if id, ok := m.X.(*Ident); ok && id.Name == "softpower" && m.Name == "watch" {
+						watched = true
+					}
+				}
+			case *EventBlock:
+				if d.Kind != "on" {
+					return
+				}
+				ref := d.Expr
+				if call, ok := ref.(*Call); ok {
+					ref = call.Fn
+				}
+				if m, ok := ref.(*Member); ok {
+					if id, ok := m.X.(*Ident); ok && id.Name == "softpower" && m.Name == "off" {
+						hasOff, offAt = true, d.At
+					}
+				}
+			}
+		})
+	}
+	if hasOff && !watched {
+		c.errorf("W626", offAt)
+	}
+}
+
+// softpowerRtcPins are the GPIOs that can wake an ESP32-family chip from deep sleep - the RTC domain's pins,
+// per chip family (ESP-IDF's esp_sleep.h list). The board's strapping pins are left out by the caller.
+func softpowerRtcPins(family string) []int {
+	switch family {
+	case "ESP32-S2", "ESP32-S3":
+		return pinsRange(0, 21)
+	case "ESP32-C3":
+		return []int{0, 1, 2, 3, 4, 5}
+	case "ESP32-C6":
+		return []int{0, 1, 2, 3, 4, 5, 6, 7}
+	default: // "ESP32" and anything not listed: the classic RTC set (34-39 are input-only but still RTC IOs)
+		return []int{0, 2, 4, 12, 13, 14, 15, 25, 26, 27, 32, 33, 34, 35, 36, 37, 38, 39}
+	}
+}
+
+func pinsRange(lo, hi int) []int {
+	var out []int
+	for p := lo; p <= hi; p++ {
+		out = append(out, p)
+	}
+	return out
+}

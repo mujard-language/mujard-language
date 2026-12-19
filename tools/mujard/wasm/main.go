@@ -150,6 +150,38 @@ func describe(_ js.Value, args []js.Value) any {
 	return out
 }
 
+// mujardOutline(source) -> JSON [{name, kind, line, col, detail?}]: the program's top-level parts for the Outline panel.
+func outline(_ js.Value, args []js.Value) any {
+	if len(args) == 0 || args[0].Type() != js.TypeString {
+		return "[]"
+	}
+	b, _ := json.Marshal(lang.Outline(args[0].String()))
+	return string(b)
+}
+
+// mujardGenerate(source, modulesJson) -> JSON {ok, files: {"sketch.ino", "mujard_program.cpp"}, diags}: the C++ a build
+// would compile for this program (the runtime and library headers are left out - the editor shows the program's own code).
+func generate(_ js.Value, args []js.Value) any {
+	if len(args) == 0 || args[0].Type() != js.TypeString {
+		return `{"ok":false,"files":{},"diags":[]}`
+	}
+	modules := map[string]string{}
+	if len(args) > 1 && args[1].Type() == js.TypeString {
+		_ = json.Unmarshal([]byte(args[1].String()), &modules)
+	}
+	files := map[string]string{}
+	sk, diags := lang.CompileModules(args[0].String(), "sketch.muj", modules)
+	if sk != nil {
+		for _, name := range []string{"sketch.ino", "mujard_program.cpp"} {
+			if text, ok := sk.Files[name]; ok {
+				files[name] = text
+			}
+		}
+	}
+	b, _ := json.Marshal(map[string]any{"ok": sk != nil, "files": files, "diags": json.RawMessage(diagsJSON(diags))})
+	return string(b)
+}
+
 func main() {
 	js.Global().Set("mujardCheck", js.FuncOf(check))
 	js.Global().Set("mujardSecrets", js.FuncOf(secrets))
@@ -161,5 +193,7 @@ func main() {
 	js.Global().Set("mujardReferences", js.FuncOf(references))
 	js.Global().Set("mujardRename", js.FuncOf(rename))
 	js.Global().Set("mujardDescribe", js.FuncOf(describe))
+	js.Global().Set("mujardOutline", js.FuncOf(outline))
+	js.Global().Set("mujardGenerate", js.FuncOf(generate))
 	select {}
 }

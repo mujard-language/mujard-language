@@ -838,6 +838,7 @@ private:
     uint8_t pin_;
     bool inv_, state_;
     uint8_t mode_;  // 0 still, 1 blink, 2 pattern, 3 melody
+    bool toneOn_ = false;  // a tone() is live on the pin (melodies track themselves in mode_ == 3)
 #ifdef MUJARD_DIRECT_PINS
     volatile uint8_t* port_ = nullptr;  // the pin's output register, once init() found it
     uint8_t mask_ = 0;
@@ -977,10 +978,15 @@ int32_t free_memory();
 /** The board's supply voltage where the chip can measure it, or none (spec Appendix A 16). */
 Opt<float> board_voltage();
 void restart();
-/** Sleep the whole program for up to t, or until the wake pin's edge (spec 6.10). pin < 0: timed. */
+/** Sleep the whole program for up to t, or until the wake pin sits at mode's level (HIGH/LOW) (spec 6.10).
+ *  pin < 0: timed. */
 void power_sleep(Time t, int8_t pin, uint8_t mode);
-/** Flush saved vars and sleep until t (or the pin's edge); the board restarts on waking (spec 6.10). */
+/** Flush saved vars and sleep until t, or until the wake pin sits at mode's level (HIGH/LOW); the board restarts
+ *  on waking (spec 6.10). t <= 0 with a pin that can wake the chip: no time limit, only the pin wakes it. */
 void power_deep_sleep(Time t, int8_t pin, uint8_t mode);
+/** True when this pin can wake the chip from deep sleep here: an RTC/deep-sleep wake GPIO on ESP32-family chips,
+ *  an external-interrupt pin on AVR; false on every other target (they have no press-to-wake). */
+bool power_wake_capable(int8_t pin);
 void watchdog(Time t);
 
 // ---- saved variables (spec 11): kept in EEPROM / flash, written at most every 5 s when they change
@@ -999,6 +1005,8 @@ extern bool storage_commit_ok;
 // RP2040/RP2350: a flash write stalls the peer core's XIP fetch, so both cores opt in here so flash_safe_execute
 // can freeze the peer during a commit. No-op on boards whose flash write is already driver-managed.
 bool coreInitFlashSafe();
+/** A block on another core rests between its turns (one scheduler tick) instead of spinning the core at 100%. */
+void coreIdle();
 int store_area_start();  // -1 when the storage is too small for a store
 Time storage_interval();  // the least time between writes (5 s on ESP32, 60 s elsewhere)
 extern void (*store_flush_hook)();

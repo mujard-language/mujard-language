@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -56,8 +57,8 @@ func TestGenerateSamples(t *testing.T) {
 			t.Errorf("%s: incomplete sketch", s.name)
 		}
 	}
-	if generated != 42 {
-		t.Errorf("expected 42 samples to generate, got %d", generated)
+	if generated != 43 {
+		t.Errorf("expected 43 samples to generate, got %d", generated)
 	}
 }
 
@@ -382,7 +383,7 @@ func TestPowerSleep(t *testing.T) {
 	}
 	cpp := sk.Files["mujard_program.cpp"]
 	for _, want := range []string{
-		"mujard::power_sleep(((mujard::Time)5000000LL), btn.pin(), FALLING);",
+		"mujard::power_sleep(((mujard::Time)5000000LL), btn.pin(), LOW);",
 		"mujard::power_deep_sleep(((mujard::Time)1800000000LL), -1, 0);",
 	} {
 		if !strings.Contains(cpp, want) {
@@ -469,6 +470,11 @@ func TestBuildMatrix(t *testing.T) {
 			for _, n := range names {
 				jobs = append(jobs, job{n, b})
 			}
+			// a two-core board also builds the two-core sample, so `on core N` gets its own proof there (2026-11-21:
+			// the sample names esp32 itself, so before this only ESP32 ever recorded multicore)
+			if samplesEnv == "" && boards[b] != nil && boards[b].Cores() > 1 {
+				jobs = append(jobs, job{twoCoreSample, b})
+			}
 		}
 	}
 	evOut := os.Getenv("MUJARD_EVIDENCE_OUT")          // write the build half of capabilities.json from this run
@@ -493,7 +499,10 @@ func TestBuildMatrix(t *testing.T) {
 	for _, j := range jobs {
 		code := src[j.sample]
 		if j.board != "" {
-			code = strings.Replace(code, "board uno", "board "+j.board, 1)
+			code = boardLineRx.ReplaceAllString(code, "board "+j.board) // the sample's own board line, whatever it names
+			if j.sample == twoCoreSample && j.board != "esp32" {
+				code = strings.ReplaceAll(code, "pin GPIO25", "pin LED") // ESP32's pin name; pinsFor maps LED where a board has none
+			}
 			for _, r := range pinsFor[j.board] {
 				code = strings.ReplaceAll(code, r[0], r[1])
 			}
@@ -692,3 +701,9 @@ func TestStoreDurabilityStatus(t *testing.T) {
 		}
 	}
 }
+
+// twoCoreSample is the multicore program the matrix builds on every two-core board; boardLineRx finds a sample's
+// board line so a sample written for another board (it names esp32) builds on the board under test.
+const twoCoreSample = "41_two_cores.muj"
+
+var boardLineRx = regexp.MustCompile(`(?m)^board \S+`)
